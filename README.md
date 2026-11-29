@@ -14,7 +14,7 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 2. **📝 Ringkasan Catatan, Audio & Video Generator**
    - 3 pilihan gaya: **Ringkas**, **Mendalam**, dan **Siap Ujian**.
    - Format keluaran tetap: **Intisari Utama**, **Poin-Poin Penting**, dan **Istilah Kunci** (berbasis materi unggahan / anti-halusinasi).
-   - Dilengkapi tombol **Dengarkan audio** (suara Neural Bahasa Indonesia Gadis/Ardi via `edge-tts` dengan cadangan `gTTS` serta unduh `.mp3`), **Buat video** (video presentasi HD 720p `.mp4` bernarasi lengkap dengan slide bermerek via `Pillow` + `imageio-ffmpeg`), dan tombol unduh `.md`.
+   - Dilengkapi tombol **Dengarkan audio** (narasi voice over Neural Bahasa Indonesia Gadis/Ardi via `edge-tts` + unduh `.mp3`), **Buat video** (video **Motion Grafis HD 720p `.mp4`** sinkron voice over dengan latar krem dot grid, aksen merah menyala & kuning-oranye, karakter 16-bit pixel art, kartu putih & mockup HP modern), serta tombol unduh `.md`.
 3. **🎯 Kuis Latihan Interaktif**
    - Pengaturan jumlah soal (**3–10 soal**) dan tingkat kesulitan (**Mudah**, **Sedang**, **Sulit**).
    - Keluaran **JSON terstruktur** dari AI lengkap dengan pembersihan markdown & mekanisme fallback.
@@ -54,6 +54,7 @@ studybuddy-ai/
 ├── .streamlit/
 │   └── config.toml     # Konfigurasi tema warna & tipografi selaras logo
 ├── assets/
+│   ├── fonts/          # Font Plus Jakarta Sans (ExtraBold & SemiBold) untuk motion grafis
 │   ├── logo.png        # Logo utama StudyBuddy AI (latar transparan)
 │   └── icon.png        # Ikon aplikasi untuk favicon tab & sidebar terlipat
 ├── app.py              # Kode utama aplikasi Streamlit StudyBuddy AI
