@@ -14,6 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -47,6 +51,18 @@ try:
     from gtts import gTTS
 except ImportError:
     gTTS = None
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+
+try:
+    import imageio_ffmpeg
+except ImportError:
+    imageio_ffmpeg = None
 
 # Lokasi aset logo lokal agar aman di Windows maupun Streamlit Community Cloud
 BASE_DIR = Path(__file__).resolve().parent
@@ -213,6 +229,8 @@ def inisialisasi_session_state() -> None:
         "ringkasan_waktu": None,
         "ringkasan_audio_bytes": None,
         "ringkasan_audio_info": None,
+        "ringkasan_video_bytes": None,
+        "ringkasan_video_info": None,
         # Tab 2: Kuis latihan interaktif
         "kuis_data": None,
         "kuis_raw_fallback": None,
@@ -328,6 +346,8 @@ def _bersihkan_area_kerja_aktif() -> None:
     st.session_state["ringkasan_waktu"] = None
     st.session_state["ringkasan_audio_bytes"] = None
     st.session_state["ringkasan_audio_info"] = None
+    st.session_state["ringkasan_video_bytes"] = None
+    st.session_state["ringkasan_video_info"] = None
     st.session_state["kuis_data"] = None
     st.session_state["kuis_raw_fallback"] = None
     st.session_state["kuis_jawaban_user"] = {}
@@ -368,6 +388,8 @@ def muat_sesi_dari_histori(sesi_id: str) -> None:
     st.session_state["ringkasan_waktu"] = target.get("ringkasan_waktu")
     st.session_state["ringkasan_audio_bytes"] = None
     st.session_state["ringkasan_audio_info"] = None
+    st.session_state["ringkasan_video_bytes"] = None
+    st.session_state["ringkasan_video_info"] = None
 
     st.session_state["kuis_data"] = deepcopy(target.get("kuis_data"))
     st.session_state["kuis_raw_fallback"] = None
@@ -908,6 +930,335 @@ def buat_audio_ringkasan(
         "Gagal membuat audio ringkasan. Pastikan koneksi internet aktif lalu coba lagi.",
         "",
     )
+
+
+def _muat_font_slide(ukuran: int, tebal: bool = False):
+    """Memuat font TrueType yang rapi untuk Windows maupun Linux Streamlit Cloud."""
+    kandidat = (
+        [
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ]
+        if tebal
+        else [
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+    )
+    for jalur in kandidat:
+        if os.path.exists(jalur):
+            try:
+                return ImageFont.truetype(jalur, ukuran)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=ukuran)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _bersihkan_teks_slide(teks: str) -> str:
+    """Menghilangkan simbol Markdown agar rapi ditampilkan di slide & dibacakan suara."""
+    bersih = re.sub(r"\*\*(.*?)\*\*", r"\1", teks or "")
+    bersih = re.sub(r"`(.*?)`", r"\1", bersih)
+    bersih = re.sub(r"^\s*[-*•]\s+", "", bersih)
+    return re.sub(r"\s+", " ", bersih).strip()
+
+
+def _pecah_ringkasan_jadi_slide(
+    teks_markdown: str, judul_topik: str, gaya: str
+) -> list[dict]:
+    """Mengubah ringkasan Markdown menjadi maksimal 7 slide presentasi belajar yang padat."""
+    judul_utama = _bersihkan_teks_slide(judul_topik) or "Ringkasan Materi Belajar"
+    if len(judul_utama) > 58:
+        judul_utama = judul_utama[:55] + "..."
+
+    slides: list[dict] = [
+        {
+            "is_cover": True,
+            "judul": judul_utama,
+            "poin": [f"Gaya ringkasan: {gaya}", "Disajikan oleh StudyBuddy AI"],
+            "narasi": f"Halo, selamat datang di ringkasan belajar StudyBuddy AI. Berikut pembahasan materi {judul_utama} dengan gaya {gaya}.",
+        }
+    ]
+
+    # Kelompokkan isi berdasarkan heading ##
+    bagian_terkumpul: list[tuple[str, list[str]]] = []
+    judul_bagian = "Intisari Materi"
+    butir_bagian: list[str] = []
+
+    for baris_mentah in (teks_markdown or "").splitlines():
+        baris = baris_mentah.strip()
+        if not baris:
+            continue
+        if baris.startswith("#"):
+            if butir_bagian:
+                bagian_terkumpul.append((judul_bagian, butir_bagian))
+                butir_bagian = []
+            judul_bagian = _bersihkan_teks_slide(baris.lstrip("#").strip()) or "Materi Belajar"
+        else:
+            teks_butir = _bersihkan_teks_slide(baris)
+            if teks_butir:
+                butir_bagian.append(teks_butir)
+
+    if butir_bagian:
+        bagian_terkumpul.append((judul_bagian, butir_bagian))
+
+    # Bagi setiap bagian menjadi potongan maks 3 poin per slide (maks 5 slide isi)
+    for jdl, daftar_poin in bagian_terkumpul:
+        for i in range(0, len(daftar_poin), 3):
+            if len(slides) >= 6:
+                break
+            potongan = daftar_poin[i : i + 3]
+            poin_rapi = [p[:190] + "..." if len(p) > 190 else p for p in potongan]
+            label_slide = jdl if i == 0 else f"{jdl} (Lanjutan)"
+            narasi_slide = f"{label_slide}. " + ". ".join(poin_rapi)
+            slides.append(
+                {
+                    "is_cover": False,
+                    "judul": label_slide,
+                    "poin": poin_rapi,
+                    "narasi": narasi_slide,
+                }
+            )
+        if len(slides) >= 6:
+            break
+
+    slides.append(
+        {
+            "is_cover": False,
+            "judul": "Langkah Belajar Selanjutnya",
+            "poin": [
+                "Uji pemahamanmu di tab Kuis latihan",
+                "Gunakan Penjelas konsep untuk istilah yang masih sulit",
+                "Semangat belajar bersama StudyBuddy AI!",
+            ],
+            "narasi": "Sekian video ringkasan belajar kali ini. Lanjutkan ke tab Kuis latihan untuk menguji pemahamanmu. Semangat belajar!",
+        }
+    )
+    return slides
+
+
+def _gambar_slide_png(slide: dict, nomor: int, total: int, output_path: Path) -> None:
+    """Merender satu gambar slide HD 1280x720 dengan gaya dan logo StudyBuddy AI."""
+    lebar, tinggi = 1280, 720
+    kanvas = Image.new("RGB", (lebar, tinggi), "#F8FAFC")
+    draw = ImageDraw.Draw(kanvas)
+
+    # Pita warna aksen indigo + teal di bagian paling atas
+    draw.rectangle([0, 0, lebar // 2, 12], fill="#434EE6")
+    draw.rectangle([lebar // 2, 0, lebar, 12], fill="#0D9488")
+
+    # Kartu utama putih di tengah
+    draw.rounded_rectangle(
+        [56, 44, lebar - 56, tinggi - 44],
+        radius=24,
+        fill="#FFFFFF",
+        outline="#E2E8F0",
+        width=2,
+    )
+
+    font_badge = _muat_font_slide(20, tebal=True)
+    font_judul = _muat_font_slide(44 if slide.get("is_cover") else 36, tebal=True)
+    font_isi = _muat_font_slide(27, tebal=False)
+    font_kecil = _muat_font_slide(19, tebal=False)
+
+    # Tempel logo StudyBuddy AI di kanan atas (atau tengah atas saat cover)
+    if LOGO_PATH.exists():
+        try:
+            logo_img = Image.open(LOGO_PATH).convert("RGBA")
+            target_w = 340 if slide.get("is_cover") else 210
+            rasio = target_w / float(logo_img.width)
+            logo_kecil = logo_img.resize(
+                (target_w, max(1, int(logo_img.height * rasio))),
+                Image.Resampling.LANCZOS,
+            )
+            lx = 104 if slide.get("is_cover") else (lebar - 96 - logo_kecil.width)
+            ly = 84 if slide.get("is_cover") else 74
+            kanvas.paste(logo_kecil, (lx, ly), logo_kecil)
+        except Exception:
+            pass
+
+    # Lencana nomor slide
+    teks_lencana = f"Slide {nomor} / {total}"
+    lx_badge = 104
+    ly_badge = 185 if slide.get("is_cover") else 82
+    draw.rounded_rectangle(
+        [lx_badge, ly_badge, lx_badge + 165, ly_badge + 40],
+        radius=20,
+        fill="#EEF2FF",
+        outline="#C7D2FE",
+        width=1,
+    )
+    draw.text((lx_badge + 24, ly_badge + 8), teks_lencana, fill="#434EE6", font=font_badge)
+
+    # Judul slide dengan word-wrap aman
+    y_kursor = (ly_badge + 64) if slide.get("is_cover") else 148
+    for baris_jdl in textwrap.wrap(slide["judul"], width=36)[:3]:
+        draw.text((104, y_kursor), baris_jdl, fill="#1E293B", font=font_judul)
+        y_kursor += 54 if slide.get("is_cover") else 46
+
+    draw.line([(104, y_kursor + 8), (lebar - 104, y_kursor + 8)], fill="#E2E8F0", width=2)
+    y_kursor += 34
+
+    # Poin-poin isi slide
+    batas_y = tinggi - 92
+    for teks_poin in slide.get("poin", []):
+        if y_kursor >= batas_y - 24:
+            break
+        if not slide.get("is_cover"):
+            draw.ellipse([108, y_kursor + 11, 122, y_kursor + 25], fill="#0D9488")
+        x_teks = 104 if slide.get("is_cover") else 142
+        for baris in textwrap.wrap(teks_poin, width=62)[:4]:
+            if y_kursor >= batas_y:
+                break
+            draw.text((x_teks, y_kursor), baris, fill="#334155", font=font_isi)
+            y_kursor += 36
+        y_kursor += 14
+
+    # Progress bar bawah
+    lebar_bar = lebar - 208
+    progres_w = int(lebar_bar * (nomor / max(1, total)))
+    draw.rounded_rectangle([104, tinggi - 68, 104 + lebar_bar, tinggi - 58], radius=5, fill="#E2E8F0")
+    draw.rounded_rectangle([104, tinggi - 68, 104 + max(16, progres_w), tinggi - 58], radius=5, fill="#434EE6")
+    draw.text((104, tinggi - 96), "StudyBuddy AI · Video Ringkasan Belajar", fill="#64748B", font=font_kecil)
+
+    kanvas.save(output_path, format="PNG")
+
+
+def buat_video_ringkasan(
+    teks_markdown: str,
+    judul_topik: str = "Ringkasan Materi Belajar",
+    gaya: str = "Ringkas",
+    label_suara: str = "Gadis (Wanita)",
+) -> tuple[bytes | None, str | None, str]:
+    """
+    Membuat video presentasi HD 720p (.mp4) dari ringkasan belajar lengkap dengan slide
+    dan narasi suara Bahasa Indonesia gratis (edge-tts + ffmpeg).
+    """
+    if Image is None or ImageDraw is None or ImageFont is None:
+        return None, "Library `Pillow` belum terpasang untuk menggambar slide video.", ""
+
+    ffmpeg_exe = None
+    if imageio_ffmpeg is not None:
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_exe = None
+    if not ffmpeg_exe:
+        ffmpeg_exe = shutil.which("ffmpeg")
+    if not ffmpeg_exe:
+        return None, "Mesin `ffmpeg` (`imageio-ffmpeg`) belum tersedia untuk merender video MP4.", ""
+
+    slides = _pecah_ringkasan_jadi_slide(teks_markdown, judul_topik, gaya)
+    if not slides:
+        return None, "Ringkasan kosong sehingga video tidak dapat dibuat.", ""
+
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            daftar_segmen: list[Path] = []
+            info_suara_terakhir = label_suara
+
+            for idx, slide in enumerate(slides, start=1):
+                png_path = tmp_path / f"slide_{idx}.png"
+                mp3_path = tmp_path / f"audio_{idx}.mp3"
+                seg_path = tmp_path / f"seg_{idx}.mp4"
+
+                _gambar_slide_png(slide, idx, len(slides), png_path)
+
+                audio_bytes, err_audio, info_suara = buat_audio_ringkasan(slide["narasi"], label_suara)
+                if err_audio or not audio_bytes:
+                    return None, err_audio or "Gagal membuat narasi suara slide.", ""
+                info_suara_terakhir = info_suara
+                mp3_path.write_bytes(audio_bytes)
+
+                cmd_seg = [
+                    ffmpeg_exe,
+                    "-y",
+                    "-loop",
+                    "1",
+                    "-framerate",
+                    "2",
+                    "-i",
+                    str(png_path),
+                    "-i",
+                    str(mp3_path),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "stillimage",
+                    "-vf",
+                    "scale=1280:720,format=yuv420p",
+                    "-r",
+                    "10",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-shortest",
+                    str(seg_path),
+                ]
+                res = subprocess.run(
+                    cmd_seg,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if res.returncode != 0 or not seg_path.exists():
+                    return None, "Gagal merender segmen video. Coba ringkas ulang materi lebih singkat.", ""
+                daftar_segmen.append(seg_path)
+
+            list_file = tmp_path / "concat.txt"
+            list_file.write_text(
+                "\n".join(f"file '{seg.as_posix()}'" for seg in daftar_segmen),
+                encoding="utf-8",
+            )
+            final_mp4 = tmp_path / "studybuddy_ringkasan.mp4"
+            cmd_concat = [
+                ffmpeg_exe,
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(list_file),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(final_mp4),
+            ]
+            res_concat = subprocess.run(
+                cmd_concat,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if res_concat.returncode != 0 or not final_mp4.exists():
+                return None, "Gagal menggabungkan video ringkasan.", ""
+
+            mp4_bytes = final_mp4.read_bytes()
+            info_video = f"Video HD 720p · {len(slides)} slide · {info_suara_terakhir}"
+            return mp4_bytes, None, info_video
+
+    except subprocess.TimeoutExpired:
+        return None, "Waktu pembuatan video habis. Coba ringkasan gaya Ringkas agar durasi lebih singkat.", ""
+    except Exception:
+        return None, "Terjadi kendala saat membuat video ringkasan. Silakan coba lagi.", ""
 
 
 def ambil_teks_dari_url(url: str) -> dict:
@@ -2077,6 +2428,8 @@ MATERI BELAJAR:
                 st.session_state["ringkasan_waktu"] = datetime.now().strftime("%d-%m-%Y %H:%M")
                 st.session_state["ringkasan_audio_bytes"] = None
                 st.session_state["ringkasan_audio_info"] = None
+                st.session_state["ringkasan_video_bytes"] = None
+                st.session_state["ringkasan_video_info"] = None
                 simpan_sesi_aktif_ke_histori()
                 st.toast("Ringkasan catatan selesai dibuat!", icon=":material/check_circle:")
             else:
@@ -2127,6 +2480,28 @@ MATERI BELAJAR:
                         else:
                             st.session_state["ringkasan_audio_bytes"] = audio_bytes
                             st.session_state["ringkasan_audio_info"] = info_suara
+                    if st.button(
+                        "Buat video",
+                        icon=":material/movie:",
+                        key="btn_video_ringkasan",
+                        width="content",
+                    ):
+                        suara_aktif = suara_pilihan or "Gadis (Wanita)"
+                        daftar_src = st.session_state.get("daftar_sumber", [])
+                        judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
+                        with st.spinner(f"Membuat video presentasi HD bernarasi ({suara_aktif})..."):
+                            mp4_bytes, err_video, info_video = buat_video_ringkasan(
+                                st.session_state["ringkasan_hasil"],
+                                judul_topik=judul_topik,
+                                gaya=gaya_tersimpan,
+                                label_suara=suara_aktif,
+                            )
+                        if err_video:
+                            st.error(err_video)
+                        else:
+                            st.session_state["ringkasan_video_bytes"] = mp4_bytes
+                            st.session_state["ringkasan_video_info"] = info_video
+                            st.toast("Video ringkasan HD siap ditonton!", icon=":material/movie:")
                     st.download_button(
                         label="Unduh (.md)",
                         data=konten_unduh.encode("utf-8"),
@@ -2154,6 +2529,25 @@ MATERI BELAJAR:
                         width="content",
                     )
                 st.audio(st.session_state["ringkasan_audio_bytes"], format="audio/mp3")
+
+            if st.session_state.get("ringkasan_video_bytes"):
+                with st.container(
+                    horizontal=True,
+                    horizontal_alignment="distribute",
+                    vertical_alignment="center",
+                ):
+                    st.caption(st.session_state.get("ringkasan_video_info") or "Video ringkasan HD")
+                    st.download_button(
+                        label="Unduh video (.mp4)",
+                        data=st.session_state["ringkasan_video_bytes"],
+                        file_name="video_ringkasan_studybuddy.mp4",
+                        mime="video/mp4",
+                        icon=":material/video_file:",
+                        type="tertiary",
+                        key="btn_unduh_mp4",
+                        width="content",
+                    )
+                st.video(st.session_state["ringkasan_video_bytes"], format="video/mp4")
 
             st.markdown(st.session_state["ringkasan_hasil"])
 

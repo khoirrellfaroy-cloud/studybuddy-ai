@@ -11,10 +11,10 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 1. **Panel Sumber Kanan (Multi-Sumber: File, Web, Audio & Video, Teks)**
    - Mendukung penambahan **lebih dari 1 sumber** (hingga 10 sumber per sesi) lewat modal **Tambahkan sumber**: file **PDF berbasis teks** (`pypdf`), file **TXT/MD**, **tautan situs web publik**, **video YouTube** (`youtube-transcript-api`), **file audio/video singkat** (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.webm`, maks. 12 MB via AI multimodal gratis), maupun **teks yang disalin**.
    - Dilengkapi centang aktif/nonaktif per sumber, deteksi PDF hasil scan/terkunci, proteksi URL privat, serta pemotongan teks aman hingga batas token gratis.
-2. **📝 Ringkasan Catatan & Audio**
+2. **📝 Ringkasan Catatan, Audio & Video Generator**
    - 3 pilihan gaya: **Ringkas**, **Mendalam**, dan **Siap Ujian**.
    - Format keluaran tetap: **Intisari Utama**, **Poin-Poin Penting**, dan **Istilah Kunci** (berbasis materi unggahan / anti-halusinasi).
-   - Dilengkapi tombol **Dengarkan audio** (suara Neural Bahasa Indonesia Gadis/Ardi via `edge-tts` dengan cadangan `gTTS` serta unduh `.mp3`) dan tombol unduh `.md`.
+   - Dilengkapi tombol **Dengarkan audio** (suara Neural Bahasa Indonesia Gadis/Ardi via `edge-tts` dengan cadangan `gTTS` serta unduh `.mp3`), **Buat video** (video presentasi HD 720p `.mp4` bernarasi lengkap dengan slide bermerek via `Pillow` + `imageio-ffmpeg`), dan tombol unduh `.md`.
 3. **🎯 Kuis Latihan Interaktif**
    - Pengaturan jumlah soal (**3–10 soal**) dan tingkat kesulitan (**Mudah**, **Sedang**, **Sulit**).
    - Keluaran **JSON terstruktur** dari AI lengkap dengan pembersihan markdown & mekanisme fallback.
@@ -38,7 +38,7 @@ Untuk menjaga stabilitas demo dan 100% gratis, aplikasi sengaja **tidak** menyer
 
 - **Bahasa:** Python 3.10+
 - **Antarmuka Web:** [Streamlit](https://streamlit.io/)
-- **Pembaca PDF & Media:** [pypdf](https://pypi.org/project/pypdf/), [youtube-transcript-api](https://pypi.org/project/youtube-transcript-api/), [edge-tts](https://pypi.org/project/edge-tts/), dan [gTTS](https://pypi.org/project/gTTS/)
+- **Pembaca PDF, Media & Video Generator:** [pypdf](https://pypi.org/project/pypdf/), [youtube-transcript-api](https://pypi.org/project/youtube-transcript-api/), [edge-tts](https://pypi.org/project/edge-tts/), [gTTS](https://pypi.org/project/gTTS/), [Pillow](https://pypi.org/project/Pillow/), dan [imageio-ffmpeg](https://pypi.org/project/imageio-ffmpeg/)
 - **AI SDK & Provider Gratis:**
   - SDK resmi [`openai`](https://pypi.org/project/openai/) (kompatibel lintas provider + auto-fallback model)
   - **Utama (Default):** **OpenRouter** (`openrouter/free` sebagai auto-router model gratis, plus cadangan `nvidia/nemotron-3.5-lightning:free`, `google/gemma-4-26b-a4b-it:free`, `google/gemma-4-31b-it:free`)
