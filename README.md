@@ -8,13 +8,13 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 
 ## ✨ Fitur Utama (Versi 1)
 
-1. **Input Materi Fleksibel & Aman**
-   - Unggah file **PDF berbasis teks** (`pypdf`) dan/atau **tempel teks catatan** langsung.
-   - Validasi input kosong, deteksi otomatis PDF hasil scan/foto tanpa lapisan teks, penanganan PDF terkunci/rusak, serta pemotongan teks aman agar tetap stabil di batas token tier gratis.
-2. **📝 Ringkasan Catatan**
+1. **Panel Sumber Kanan (Multi-Sumber: File, Web, Audio & Video, Teks)**
+   - Mendukung penambahan **lebih dari 1 sumber** (hingga 10 sumber per sesi) lewat modal **Tambahkan sumber**: file **PDF berbasis teks** (`pypdf`), file **TXT/MD**, **tautan situs web publik**, **video YouTube** (`youtube-transcript-api`), **file audio/video singkat** (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.webm`, maks. 12 MB via AI multimodal gratis), maupun **teks yang disalin**.
+   - Dilengkapi centang aktif/nonaktif per sumber, deteksi PDF hasil scan/terkunci, proteksi URL privat, serta pemotongan teks aman hingga batas token gratis.
+2. **📝 Ringkasan Catatan & Audio**
    - 3 pilihan gaya: **Ringkas**, **Mendalam**, dan **Siap Ujian**.
    - Format keluaran tetap: **Intisari Utama**, **Poin-Poin Penting**, dan **Istilah Kunci** (berbasis materi unggahan / anti-halusinasi).
-   - Dilengkapi tombol unduh hasil ringkasan ke format `.md`.
+   - Dilengkapi tombol **Dengarkan audio** (ringkasan suara Bahasa Indonesia via `gTTS`) dan tombol unduh `.md`.
 3. **🎯 Kuis Latihan Interaktif**
    - Pengaturan jumlah soal (**3–10 soal**) dan tingkat kesulitan (**Mudah**, **Sedang**, **Sulit**).
    - Keluaran **JSON terstruktur** dari AI lengkap dengan pembersihan markdown & mekanisme fallback.
@@ -22,13 +22,15 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 4. **💡 Penjelas Konsep Sulit**
    - Penjelasan istilah/topik dengan 3 gaya: **Analogi Pemula**, **Langkah demi Langkah**, dan **Contoh Nyata**.
    - Opsi menjadikan materi unggahan sebagai konteks utama dan riwayat tanya-jawab selama sesi berjalan (`st.session_state`).
+5. **🗂️ Sidebar Histori Auto-Hover & Modal Pengaturan**
+   - Panel kiri terlipat rapi dan terbuka otomatis saat kursor mendekat, menampilkan tombol **Percakapan baru** serta daftar riwayat sesi belajar (bisa dibuka ulang tanpa request AI ulang).
+   - Pengaturan penyedia AI, model, dan API key berada di tombol **Penyedia & Model** pada bagian bawah sidebar.
 
-### Batasan Lingkup Versi 1
-Untuk menjaga stabilitas demo dan fokus pada 3 fitur inti, Versi 1 sengaja **tidak** menyertakan:
+### Batasan Lingkup
+Untuk menjaga stabilitas demo dan 100% gratis, aplikasi sengaja **tidak** menyertakan:
 - Sistem login / akun pengguna
 - Database permanen (data disimpan sementara di `st.session_state`)
 - OCR untuk PDF hasil scan/foto
-- Pemrosesan audio atau video
 
 ---
 
@@ -36,7 +38,7 @@ Untuk menjaga stabilitas demo dan fokus pada 3 fitur inti, Versi 1 sengaja **tid
 
 - **Bahasa:** Python 3.10+
 - **Antarmuka Web:** [Streamlit](https://streamlit.io/)
-- **Pembaca PDF:** [pypdf](https://pypi.org/project/pypdf/)
+- **Pembaca PDF & Media:** [pypdf](https://pypi.org/project/pypdf/), [youtube-transcript-api](https://pypi.org/project/youtube-transcript-api/), dan [gTTS](https://pypi.org/project/gTTS/)
 - **AI SDK & Provider Gratis:**
   - SDK resmi [`openai`](https://pypi.org/project/openai/) (kompatibel lintas provider + auto-fallback model)
   - **Utama (Default):** **OpenRouter** (`openrouter/free` sebagai auto-router model gratis, plus cadangan `nvidia/nemotron-3.5-lightning:free`, `google/gemma-4-26b-a4b-it:free`, `google/gemma-4-31b-it:free`)
@@ -49,6 +51,11 @@ Untuk menjaga stabilitas demo dan fokus pada 3 fitur inti, Versi 1 sengaja **tid
 
 ```text
 studybuddy-ai/
+├── .streamlit/
+│   └── config.toml     # Konfigurasi tema warna & tipografi selaras logo
+├── assets/
+│   ├── logo.png        # Logo utama StudyBuddy AI (latar transparan)
+│   └── icon.png        # Ikon aplikasi untuk favicon tab & sidebar terlipat
 ├── app.py              # Kode utama aplikasi Streamlit StudyBuddy AI
 ├── requirements.txt    # Daftar library Python yang dibutuhkan
 ├── .gitignore          # Daftar file rahasia & sementara yang tidak ikut diunggah ke GitHub
