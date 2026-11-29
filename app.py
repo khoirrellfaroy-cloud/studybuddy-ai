@@ -3,6 +3,7 @@ StudyBuddy AI - Asisten Belajar AI Berbasis Materi
 Proyek Hackathon: Build Your First AI App 2026 (Devpost - AI Study Assistants)
 """
 
+import asyncio
 import base64
 from copy import deepcopy
 from datetime import datetime
@@ -36,6 +37,11 @@ try:
     from youtube_transcript_api import YouTubeTranscriptApi
 except ImportError:
     YouTubeTranscriptApi = None
+
+try:
+    import edge_tts
+except ImportError:
+    edge_tts = None
 
 try:
     from gtts import gTTS
@@ -112,6 +118,11 @@ MODEL_VIDEO_OPENROUTER = [
     "nvidia/nemotron-3.5-super-vl:free",
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 ]
+# Pilihan suara Neural Bahasa Indonesia gratis (Microsoft Edge TTS)
+PILIHAN_SUARA_AUDIO = {
+    "Gadis (Wanita)": "id-ID-GadisNeural",
+    "Ardi (Pria)": "id-ID-ArdiNeural",
+}
 
 
 # ==============================================================================
@@ -201,6 +212,7 @@ def inisialisasi_session_state() -> None:
         "ringkasan_gaya": None,
         "ringkasan_waktu": None,
         "ringkasan_audio_bytes": None,
+        "ringkasan_audio_info": None,
         # Tab 2: Kuis latihan interaktif
         "kuis_data": None,
         "kuis_raw_fallback": None,
@@ -315,6 +327,7 @@ def _bersihkan_area_kerja_aktif() -> None:
     st.session_state["ringkasan_gaya"] = None
     st.session_state["ringkasan_waktu"] = None
     st.session_state["ringkasan_audio_bytes"] = None
+    st.session_state["ringkasan_audio_info"] = None
     st.session_state["kuis_data"] = None
     st.session_state["kuis_raw_fallback"] = None
     st.session_state["kuis_jawaban_user"] = {}
@@ -354,6 +367,7 @@ def muat_sesi_dari_histori(sesi_id: str) -> None:
     st.session_state["ringkasan_gaya"] = target.get("ringkasan_gaya")
     st.session_state["ringkasan_waktu"] = target.get("ringkasan_waktu")
     st.session_state["ringkasan_audio_bytes"] = None
+    st.session_state["ringkasan_audio_info"] = None
 
     st.session_state["kuis_data"] = deepcopy(target.get("kuis_data"))
     st.session_state["kuis_raw_fallback"] = None
@@ -839,28 +853,61 @@ def proses_media_dengan_ai(
         return False, "Terjadi kendala saat memproses media. Coba file yang lebih kecil atau tautan YouTube."
 
 
-def buat_audio_ringkasan(teks_markdown: str) -> tuple[bytes | None, str | None]:
-    """Mengubah teks ringkasan Markdown menjadi audio MP3 Bahasa Indonesia menggunakan gTTS."""
-    if gTTS is None:
-        return None, "Library `gTTS` belum terpasang di lingkungan Python."
+async def _hasilkan_stream_edge_tts(teks: str, kode_suara: str) -> bytes:
+    """Mengambil aliran audio MP3 dari edge-tts ke dalam bytes di memori."""
+    komunikator = edge_tts.Communicate(teks, kode_suara)
+    potongan_audio = bytearray()
+    async for bagian in komunikator.stream():
+        if bagian.get("type") == "audio":
+            potongan_audio.extend(bagian["data"])
+    return bytes(potongan_audio)
 
+
+def buat_audio_ringkasan(
+    teks_markdown: str, label_suara: str = "Gadis (Wanita)"
+) -> tuple[bytes | None, str | None, str]:
+    """
+    Mengubah teks ringkasan Markdown menjadi audio MP3 Bahasa Indonesia yang natural
+    memakai edge-tts (suara Neural Gadis/Ardi gratis tanpa API key), dengan fallback ke gTTS.
+    """
     teks_polos = re.sub(r"[#*`_>-]+", " ", teks_markdown or "")
     teks_polos = re.sub(r"\s+", " ", teks_polos).strip()
     if not teks_polos:
-        return None, "Teks ringkasan kosong."
+        return None, "Teks ringkasan kosong.", ""
 
-    # Batasi agar pembuatan audio cepat & ringan (< 3.200 karakter)
-    if len(teks_polos) > 3200:
-        teks_polos = teks_polos[:3200].rsplit(" ", 1)[0]
+    # Batasi agar pembuatan audio cepat & ringan (< 3.500 karakter)
+    if len(teks_polos) > 3500:
+        teks_polos = teks_polos[:3500].rsplit(" ", 1)[0]
 
-    try:
-        buffer_mp3 = io.BytesIO()
-        tts = gTTS(text=teks_polos, lang="id", slow=False)
-        tts.write_to_fp(buffer_mp3)
-        buffer_mp3.seek(0)
-        return buffer_mp3.read(), None
-    except Exception:
-        return None, "Gagal membuat audio ringkasan. Pastikan koneksi internet aktif lalu coba lagi."
+    # 1. Coba mesin utama: edge-tts (suara Neural Bahasa Indonesia)
+    if edge_tts is not None:
+        kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
+        loop = asyncio.new_event_loop()
+        try:
+            audio_bytes = loop.run_until_complete(_hasilkan_stream_edge_tts(teks_polos, kode_suara))
+            if audio_bytes:
+                return audio_bytes, None, f"Suara Neural: {label_suara}"
+        except Exception:
+            pass
+        finally:
+            loop.close()
+
+    # 2. Fallback otomatis ke gTTS bila edge-tts sedang tidak dapat dijangkau
+    if gTTS is not None:
+        try:
+            buffer_mp3 = io.BytesIO()
+            tts = gTTS(text=teks_polos, lang="id", slow=False)
+            tts.write_to_fp(buffer_mp3)
+            buffer_mp3.seek(0)
+            return buffer_mp3.read(), None, "Suara cadangan (gTTS)"
+        except Exception:
+            pass
+
+    return (
+        None,
+        "Gagal membuat audio ringkasan. Pastikan koneksi internet aktif lalu coba lagi.",
+        "",
+    )
 
 
 def ambil_teks_dari_url(url: str) -> dict:
@@ -2029,6 +2076,7 @@ MATERI BELAJAR:
                 st.session_state["ringkasan_gaya"] = gaya_aktif
                 st.session_state["ringkasan_waktu"] = datetime.now().strftime("%d-%m-%Y %H:%M")
                 st.session_state["ringkasan_audio_bytes"] = None
+                st.session_state["ringkasan_audio_info"] = None
                 simpan_sesi_aktif_ke_histori()
                 st.toast("Ringkasan catatan selesai dibuat!", icon=":material/check_circle:")
             else:
@@ -2054,18 +2102,31 @@ MATERI BELAJAR:
                     st.badge(gaya_tersimpan, icon=":material/style:", color="primary")
                     st.caption(f"Dibuat pada {waktu_tersimpan}")
                 with st.container(horizontal=True, vertical_alignment="center"):
+                    suara_pilihan = st.segmented_control(
+                        "Suara audio",
+                        options=list(PILIHAN_SUARA_AUDIO.keys()),
+                        default="Gadis (Wanita)",
+                        selection_mode="single",
+                        required=True,
+                        label_visibility="collapsed",
+                        key="pilihan_suara_ctrl",
+                    )
                     if st.button(
                         "Dengarkan audio",
                         icon=":material/volume_up:",
                         key="btn_audio_ringkasan",
                         width="content",
                     ):
-                        with st.spinner("Membuat audio ringkasan Bahasa Indonesia..."):
-                            audio_bytes, err_audio = buat_audio_ringkasan(st.session_state["ringkasan_hasil"])
+                        suara_aktif = suara_pilihan or "Gadis (Wanita)"
+                        with st.spinner(f"Membuat audio suara {suara_aktif}..."):
+                            audio_bytes, err_audio, info_suara = buat_audio_ringkasan(
+                                st.session_state["ringkasan_hasil"], suara_aktif
+                            )
                         if err_audio:
                             st.error(err_audio)
                         else:
                             st.session_state["ringkasan_audio_bytes"] = audio_bytes
+                            st.session_state["ringkasan_audio_info"] = info_suara
                     st.download_button(
                         label="Unduh (.md)",
                         data=konten_unduh.encode("utf-8"),
@@ -2076,6 +2137,22 @@ MATERI BELAJAR:
                     )
 
             if st.session_state.get("ringkasan_audio_bytes"):
+                with st.container(
+                    horizontal=True,
+                    horizontal_alignment="distribute",
+                    vertical_alignment="center",
+                ):
+                    st.caption(st.session_state.get("ringkasan_audio_info") or "Audio ringkasan")
+                    st.download_button(
+                        label="Unduh audio (.mp3)",
+                        data=st.session_state["ringkasan_audio_bytes"],
+                        file_name="ringkasan_studybuddy.mp3",
+                        mime="audio/mpeg",
+                        icon=":material/audio_file:",
+                        type="tertiary",
+                        key="btn_unduh_mp3",
+                        width="content",
+                    )
                 st.audio(st.session_state["ringkasan_audio_bytes"], format="audio/mp3")
 
             st.markdown(st.session_state["ringkasan_hasil"])
