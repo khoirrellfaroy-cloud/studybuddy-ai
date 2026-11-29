@@ -7,6 +7,7 @@ import asyncio
 import base64
 from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from html.parser import HTMLParser
 import io
 import ipaddress
@@ -232,6 +233,9 @@ def inisialisasi_session_state() -> None:
         "ringkasan_waktu": None,
         "ringkasan_audio_bytes": None,
         "ringkasan_audio_info": None,
+        "ringkasan_audio_suara": None,
+        "ringkasan_audio_durasi_scene": None,
+        "ringkasan_storyboard": None,
         "ringkasan_video_bytes": None,
         "ringkasan_video_info": None,
         # Tab 2: Kuis latihan interaktif
@@ -349,6 +353,9 @@ def _bersihkan_area_kerja_aktif() -> None:
     st.session_state["ringkasan_waktu"] = None
     st.session_state["ringkasan_audio_bytes"] = None
     st.session_state["ringkasan_audio_info"] = None
+    st.session_state["ringkasan_audio_suara"] = None
+    st.session_state["ringkasan_audio_durasi_scene"] = None
+    st.session_state["ringkasan_storyboard"] = None
     st.session_state["ringkasan_video_bytes"] = None
     st.session_state["ringkasan_video_info"] = None
     st.session_state["kuis_data"] = None
@@ -391,6 +398,9 @@ def muat_sesi_dari_histori(sesi_id: str) -> None:
     st.session_state["ringkasan_waktu"] = target.get("ringkasan_waktu")
     st.session_state["ringkasan_audio_bytes"] = None
     st.session_state["ringkasan_audio_info"] = None
+    st.session_state["ringkasan_audio_suara"] = None
+    st.session_state["ringkasan_audio_durasi_scene"] = None
+    st.session_state["ringkasan_storyboard"] = None
     st.session_state["ringkasan_video_bytes"] = None
     st.session_state["ringkasan_video_info"] = None
 
@@ -878,9 +888,45 @@ def proses_media_dengan_ai(
         return False, "Terjadi kendala saat memproses media. Coba file yang lebih kecil atau tautan YouTube."
 
 
-async def _hasilkan_stream_edge_tts(teks: str, kode_suara: str) -> bytes:
+def _dapatkan_ffmpeg_exe() -> str | None:
+    """Mencari executable ffmpeg dari imageio-ffmpeg atau PATH sistem."""
+    ffmpeg_exe = None
+    if imageio_ffmpeg is not None:
+        try:
+            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            ffmpeg_exe = None
+    if not ffmpeg_exe:
+        ffmpeg_exe = shutil.which("ffmpeg")
+    return ffmpeg_exe
+
+
+def _ukur_durasi_audio_detik(ffmpeg_exe: str, mp3_path: Path, perkiraan_default: float = 18.0) -> float:
+    """Mengukur durasi file MP3 dalam detik menggunakan output ffmpeg."""
+    try:
+        res = subprocess.run(
+            [ffmpeg_exe, "-i", str(mp3_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        cocok = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
+        if cocok:
+            jam = int(cocok.group(1))
+            menit = int(cocok.group(2))
+            detik = float(cocok.group(3))
+            total = jam * 3600 + menit * 60 + detik
+            if total > 0.35:
+                return total
+    except Exception:
+        pass
+    return perkiraan_default
+
+
+async def _hasilkan_stream_edge_tts(teks: str, kode_suara: str, rate: str = "+4%") -> bytes:
     """Mengambil aliran audio MP3 dari edge-tts ke dalam bytes di memori."""
-    komunikator = edge_tts.Communicate(teks, kode_suara)
+    komunikator = edge_tts.Communicate(teks, kode_suara, rate=rate)
     potongan_audio = bytearray()
     async for bagian in komunikator.stream():
         if bagian.get("type") == "audio":
@@ -888,15 +934,28 @@ async def _hasilkan_stream_edge_tts(teks: str, kode_suara: str) -> bytes:
     return bytes(potongan_audio)
 
 
+async def _hasilkan_semua_segmen_edge_tts(
+    teks_list: list[str], kode_suara: str, rate: str = "+4%"
+) -> list[bytes]:
+    """Menjalankan sintesis edge-tts secara paralel untuk setiap segmen scene."""
+    tugas = [_hasilkan_stream_edge_tts(t, kode_suara, rate=rate) for t in teks_list]
+    return list(await asyncio.gather(*tugas))
+
+
+def _bersihkan_teks_voiceover(teks: str) -> str:
+    """Membersihkan karakter Markdown agar teks narasi voice over terdengar luwes."""
+    teks_polos = re.sub(r"[#*`_>-]+", " ", teks or "")
+    return re.sub(r"\s+", " ", teks_polos).strip()
+
+
 def buat_audio_ringkasan(
-    teks_markdown: str, label_suara: str = "Gadis (Wanita)"
+    teks_markdown: str, label_suara: str = "Gadis (Wanita)", rate: str = "+4%"
 ) -> tuple[bytes | None, str | None, str]:
     """
     Mengubah teks ringkasan Markdown menjadi audio MP3 Bahasa Indonesia yang natural
     memakai edge-tts (suara Neural Gadis/Ardi gratis tanpa API key), dengan fallback ke gTTS.
     """
-    teks_polos = re.sub(r"[#*`_>-]+", " ", teks_markdown or "")
-    teks_polos = re.sub(r"\s+", " ", teks_polos).strip()
+    teks_polos = _bersihkan_teks_voiceover(teks_markdown)
     if not teks_polos:
         return None, "Teks ringkasan kosong.", ""
 
@@ -909,7 +968,9 @@ def buat_audio_ringkasan(
         kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
         loop = asyncio.new_event_loop()
         try:
-            audio_bytes = loop.run_until_complete(_hasilkan_stream_edge_tts(teks_polos, kode_suara))
+            audio_bytes = loop.run_until_complete(
+                _hasilkan_stream_edge_tts(teks_polos, kode_suara, rate=rate)
+            )
             if audio_bytes:
                 return audio_bytes, None, f"Suara Neural: {label_suara}"
         except Exception:
@@ -935,8 +996,102 @@ def buat_audio_ringkasan(
     )
 
 
+def buat_audio_per_scene_dan_gabung(
+    scenes: list[dict], label_suara: str = "Gadis (Wanita)"
+) -> tuple[bytes | None, list[float] | None, str | None, str]:
+    """
+    Menghasilkan audio voice over per-scene secara paralel agar pergantian scene video
+    sinkron tepat saat narator selesai berbicara, lalu menggabungkannya menjadi satu MP3.
+    Mengembalikan: (mp3_bytes, daftar_durasi_detik_atau_None, error_msg, info_suara).
+    """
+    if not scenes:
+        return None, None, "Daftar scene narasi kosong.", ""
+
+    teks_scenes: list[str] = []
+    for s in scenes:
+        t = _bersihkan_teks_voiceover(s.get("narasi", ""))
+        if not t:
+            t = _bersihkan_teks_voiceover(s.get("kata_kunci_utama", "Materi belajar"))
+        teks_scenes.append(t)
+
+    ffmpeg_exe = _dapatkan_ffmpeg_exe()
+
+    # 1. Sintesis paralel via edge-tts agar cepat & tepat per-scene
+    if edge_tts is not None:
+        kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
+        loop = asyncio.new_event_loop()
+        try:
+            seg_bytes_list = loop.run_until_complete(
+                _hasilkan_semua_segmen_edge_tts(teks_scenes, kode_suara, rate="+4%")
+            )
+        except Exception:
+            seg_bytes_list = []
+        finally:
+            loop.close()
+
+        if len(seg_bytes_list) == len(teks_scenes) and all(seg_bytes_list):
+            try:
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    durasi_scene: list[float] = []
+                    seg_paths: list[Path] = []
+                    for idx, (seg_bytes, teks_s) in enumerate(zip(seg_bytes_list, teks_scenes)):
+                        p_seg = tmp_path / f"seg_{idx:02d}.mp3"
+                        p_seg.write_bytes(seg_bytes)
+                        seg_paths.append(p_seg)
+                        perkiraan = max(2.2, len(teks_s) / 14.5)
+                        if ffmpeg_exe:
+                            dur = _ukur_durasi_audio_detik(ffmpeg_exe, p_seg, perkiraan_default=perkiraan)
+                        else:
+                            dur = perkiraan
+                        durasi_scene.append(dur)
+
+                    # Gabungkan segmen MP3 memakai concat demuxer (-c copy) tanpa perlu re-encode
+                    mp3_gabung = None
+                    if ffmpeg_exe:
+                        daftar_txt = tmp_path / "concat.txt"
+                        daftar_txt.write_text(
+                            "\n".join(f"file '{p.as_posix()}'" for p in seg_paths),
+                            encoding="utf-8",
+                        )
+                        out_mp3 = tmp_path / "voiceover_gabung.mp3"
+                        res = subprocess.run(
+                            [
+                                ffmpeg_exe,
+                                "-y",
+                                "-f",
+                                "concat",
+                                "-safe",
+                                "0",
+                                "-i",
+                                str(daftar_txt),
+                                "-c",
+                                "copy",
+                                str(out_mp3),
+                            ],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            timeout=20,
+                        )
+                        if res.returncode == 0 and out_mp3.exists() and out_mp3.stat().st_size > 0:
+                            mp3_gabung = out_mp3.read_bytes()
+
+                    if not mp3_gabung:
+                        mp3_gabung = b"".join(seg_bytes_list)
+
+                    return mp3_gabung, durasi_scene, None, f"Suara Neural: {label_suara}"
+            except Exception:
+                return b"".join(seg_bytes_list), None, None, f"Suara Neural: {label_suara}"
+
+    # 2. Fallback ke pembuatan audio tunggal (durasi dibagi proporsional oleh video engine)
+    naskah_gabung = " ".join(teks_scenes)
+    audio_bytes, err_msg, info_suara = buat_audio_ringkasan(naskah_gabung, label_suara=label_suara)
+    return audio_bytes, None, err_msg, info_suara
+
+
+@lru_cache(maxsize=64)
 def _muat_font_slide(ukuran: int, tebal: bool = False):
-    """Memuat font geometris modern (Plus Jakarta Sans) dengan fallback font sistem."""
+    """Memuat font geometris modern (Plus Jakarta Sans) dengan cache agar 30 FPS cepat."""
     kandidat = (
         [
             str(FONT_BOLD_PATH),
@@ -969,15 +1124,34 @@ def _muat_font_slide(ukuran: int, tebal: bool = False):
 
 
 def _bersihkan_teks_slide(teks: str) -> str:
-    """Menghilangkan simbol Markdown agar rapi dibacakan voice over."""
+    """Menghilangkan simbol Markdown agar rapi diolah menjadi kata kunci dan narasi."""
     bersih = re.sub(r"\*\*(.*?)\*\*", r"\1", teks or "")
     bersih = re.sub(r"`(.*?)`", r"\1", bersih)
     bersih = re.sub(r"^\s*[-*•]\s+", "", bersih)
     return re.sub(r"\s+", " ", bersih).strip()
 
 
-def _ekstrak_kata_kunci_pendek(teks: str, maks_kata: int = 5, maks_kar: int = 34) -> str:
-    """Mengambil frasa kata kunci singkat dari kalimat agar teks di layar padat & tidak bertumpuk."""
+def _potong_kata_rapi(teks: str, maks_kar: int = 24) -> str:
+    """Memendekkan frasa tepat di batas kata tanpa meninggalkan tanda elipsis (…) yang memotong makna."""
+    teks_bersih = re.sub(r"\s+", " ", (teks or "")).strip(" .,;:-")
+    if len(teks_bersih) <= maks_kar:
+        return teks_bersih
+
+    kata_list = teks_bersih.split()
+    hasil_kata: list[str] = []
+    for k in kata_list:
+        kandidat = " ".join(hasil_kata + [k]) if hasil_kata else k
+        if len(kandidat) <= maks_kar:
+            hasil_kata.append(k)
+        else:
+            break
+    if hasil_kata:
+        return " ".join(hasil_kata).strip(" .,;:-")
+    return teks_bersih[:maks_kar].strip(" .,;:-")
+
+
+def _ekstrak_kata_kunci_pendek(teks: str, maks_kata: int = 4, maks_kar: int = 24) -> str:
+    """Mengambil frasa kata kunci utuh dari kalimat tanpa terpotong elipsis dan bebas tumpang tindih."""
     bersih = _bersihkan_teks_slide(teks)
     if not bersih:
         return "Kata Kunci"
@@ -985,34 +1159,31 @@ def _ekstrak_kata_kunci_pendek(teks: str, maks_kata: int = 5, maks_kar: int = 34
     # Jika formatnya "Istilah: penjelasan", ambil nama istilahnya saja
     if ":" in bersih:
         bagian_kiri = bersih.split(":", 1)[0].strip()
-        if 2 <= len(bagian_kiri) <= maks_kar + 6:
+        if 2 <= len(bagian_kiri) <= maks_kar + 8:
             bersih = bagian_kiri
 
     kata_henti = {
         "adalah", "merupakan", "yaitu", "yakni", "untuk", "dalam", "dengan",
         "pada", "dari", "yang", "dan", "atau", "bahwa", "sebagai", "oleh",
-        "proses", "hal", "secara", "ketika", "saat", "berdasarkan", "terjadi",
+        "hal", "secara", "ketika", "saat", "berdasarkan", "terjadi", "sehingga",
+        "ini", "itu", "menjadi", "membuat", "terhadap", "melalui", "berikut",
     }
     kata_list = [k.strip(".,;!?()[]{}\"'") for k in bersih.split()]
     kata_inti = [k for k in kata_list if k and k.lower() not in kata_henti]
     pilihan = kata_inti[:maks_kata] if len(kata_inti) >= 2 else kata_list[:maks_kata]
-    hasil = " ".join(pilihan).strip() or bersih[:maks_kar]
-
-    if len(hasil) > maks_kar:
-        hasil = hasil[: maks_kar - 1].rsplit(" ", 1)[0].strip() or hasil[: maks_kar - 1]
-        hasil = hasil.rstrip(".,;:") + "…"
-    return hasil
+    hasil = " ".join(pilihan).strip() or bersih
+    return _potong_kata_rapi(hasil, maks_kar=maks_kar) or "Kata Kunci"
 
 
 def _susun_narasi_dan_scene_motion(
     teks_markdown: str, judul_topik: str, gaya: str
 ) -> tuple[str, list[dict]]:
     """
-    Menyusun naskah voice over bergaya explainer yang enak didengar sekaligus daftar scene
-    motion grafis berisi kata kunci pendek (anti-tumpuk).
+    Fallback deterministik yang menyusun naskah voice over bergaya explainer santai
+    sekaligus daftar scene motion grafis dengan variasi layout & kata kunci bersih.
     """
     topik_bersih = _bersihkan_teks_slide(judul_topik) or "Materi Belajar"
-    topik_singkat = _ekstrak_kata_kunci_pendek(topik_bersih, maks_kata=3, maks_kar=22)
+    topik_singkat = _ekstrak_kata_kunci_pendek(topik_bersih, maks_kata=3, maks_kar=20)
 
     # Kelompokkan isi ringkasan berdasarkan heading ##
     bagian_map: list[tuple[str, list[str]]] = []
@@ -1053,18 +1224,18 @@ def _susun_narasi_dan_scene_motion(
 
     scenes: list[dict] = []
 
-    # Scene 1: Cover pembuka
+    # Scene 1: Cover hook
     scenes.append(
         {
             "layout": "cover",
-            "label_atas": f"RINGKASAN {gaya.upper()}",
+            "label_atas": f"MODUL {gaya.upper()}"[:18],
             "kata_kunci_utama": topik_singkat.upper(),
-            "daftar_chip": ["INTISARI CEPAT", "POIN UTAMA", "SIAP UJIAN"],
+            "daftar_chip": ["KONSEP INTI", "ALUR PENTING", "SIAP KUIS"],
             "narasi": (
-                f"Halo sobat belajar! Yuk kita pahami materi {topik_bersih} secara cepat dan terstruktur "
-                f"dengan gaya {gaya}."
+                f"Pernah bingung memahami {topik_bersih}? "
+                f"Tenang, dalam beberapa puluh detik ini kita bedah intinya dengan gaya {gaya}."
             ),
-            "pose": 0,
+            "pose": 2,
         }
     )
 
@@ -1073,16 +1244,16 @@ def _susun_narasi_dan_scene_motion(
         gabung_inti = " ".join(intisari_kalimat[:2])
         kata_kunci_inti = _ekstrak_kata_kunci_pendek(intisari_kalimat[0], maks_kata=3, maks_kar=20)
         potong_inti = re.split(r"(?<=[.!?])\s+", gabung_inti)
-        chip_inti = [_ekstrak_kata_kunci_pendek(k, maks_kata=4, maks_kar=24) for k in potong_inti[:3] if k.strip()]
+        chip_inti = [_ekstrak_kata_kunci_pendek(k, maks_kata=3, maks_kar=24) for k in potong_inti[:3] if k.strip()]
         if not chip_inti:
             chip_inti = [kata_kunci_inti]
         scenes.append(
             {
                 "layout": "kartu",
-                "label_atas": "INTISARI UTAMA",
+                "label_atas": "KONSEP INTI",
                 "kata_kunci_utama": kata_kunci_inti.upper(),
                 "daftar_chip": chip_inti,
-                "narasi": f"Pertama, inti utamanya adalah ini. {gabung_inti}",
+                "narasi": f"Gambaran besarnya begini. {gabung_inti}",
                 "pose": 1,
             }
         )
@@ -1091,48 +1262,49 @@ def _susun_narasi_dan_scene_motion(
     if poin_kalimat:
         poin_terpilih = poin_kalimat[:3]
         kata_utama_poin = _ekstrak_kata_kunci_pendek(poin_terpilih[0], maks_kata=3, maks_kar=18)
-        chip_poin = [_ekstrak_kata_kunci_pendek(p, maks_kata=4, maks_kar=22) for p in poin_terpilih]
-        narasi_poin = "Nah, catat poin-poin pentingnya. " + ". ".join(poin_terpilih)
+        chip_poin = [_ekstrak_kata_kunci_pendek(p, maks_kata=3, maks_kar=22) for p in poin_terpilih]
+        narasi_poin = "Biar makin kebayang, pegang poin kuncinya ini. " + ". ".join(poin_terpilih)
         scenes.append(
             {
                 "layout": "hp",
-                "label_atas": "POIN PENTING",
+                "label_atas": "POIN KUNCI",
                 "kata_kunci_utama": kata_utama_poin.upper(),
                 "daftar_chip": chip_poin,
                 "narasi": narasi_poin,
-                "pose": 2,
+                "pose": 3,
             }
         )
 
-    # Scene 4: Tambahan poin jika banyak (Kartu)
+    # Scene 4: Perbandingan / Detail Lanjutan (Layout 2 kolom jika minimal 2 poin)
     if len(poin_kalimat) > 3:
         poin_lanjutan = poin_kalimat[3:6]
         kata_utama_2 = _ekstrak_kata_kunci_pendek(poin_lanjutan[0], maks_kata=3, maks_kar=18)
-        chip_2 = [_ekstrak_kata_kunci_pendek(p, maks_kata=4, maks_kar=24) for p in poin_lanjutan]
+        chip_2 = [_ekstrak_kata_kunci_pendek(p, maks_kata=3, maks_kar=24) for p in poin_lanjutan]
         scenes.append(
             {
-                "layout": "kartu",
-                "label_atas": "DETAIL PENTING",
+                "layout": "banding" if len(chip_2) >= 2 else "kartu",
+                "label_atas": "ALUR & HUBUNGAN" if len(chip_2) >= 2 else "DETAIL PENTING",
                 "kata_kunci_utama": kata_utama_2.upper(),
                 "daftar_chip": chip_2,
-                "narasi": "Berikutnya, perhatikan juga bagian penting ini. " + ". ".join(poin_lanjutan),
+                "narasi": "Perhatikan juga bagian penting berikutnya. " + ". ".join(poin_lanjutan),
                 "pose": 1,
             }
         )
 
-    # Scene 5: Istilah Kunci (Mockup HP / Kartu)
+    # Scene 5: Istilah Kunci (Banding atau HP)
     if istilah_kalimat:
         istilah_terpilih = istilah_kalimat[:3]
-        chip_istilah = [_ekstrak_kata_kunci_pendek(i, maks_kata=3, maks_kar=20) for i in istilah_terpilih]
-        kata_istilah = chip_istilah[0] if chip_istilah else "ISTILAH KUNCI"
+        chip_istilah = [_ekstrak_kata_kunci_pendek(i, maks_kata=3, maks_kar=22) for i in istilah_terpilih]
+        kata_istilah = chip_istilah[0] if chip_istilah else "ISTILAH WAJIB"
+        layout_istilah = "banding" if scenes[-1]["layout"] != "banding" and len(chip_istilah) >= 2 else "kartu"
         scenes.append(
             {
-                "layout": "hp" if scenes[-1]["layout"] != "hp" else "kartu",
-                "label_atas": "ISTILAH KUNCI",
+                "layout": layout_istilah,
+                "label_atas": "ISTILAH WAJIB",
                 "kata_kunci_utama": kata_istilah.upper(),
                 "daftar_chip": chip_istilah,
-                "narasi": "Supaya makin hafal saat ujian, pahami istilah kuncinya. " + ". ".join(istilah_terpilih),
-                "pose": 2,
+                "narasi": "Sebelum ujian, kunci dulu istilah penting ini di ingatanmu. " + ". ".join(istilah_terpilih),
+                "pose": 3,
             }
         )
 
@@ -1140,12 +1312,12 @@ def _susun_narasi_dan_scene_motion(
     scenes.append(
         {
             "layout": "outro",
-            "label_atas": "LANGKAH BERIKUTNYA",
+            "label_atas": "KESIMPULAN",
             "kata_kunci_utama": "UJI DI KUIS!",
-            "daftar_chip": ["LATIHAN SOAL", "PAHAM KONSEP", "SIAP UJIAN"],
+            "daftar_chip": ["PAHAM KONSEP", "LATIHAN SOAL", "SIAP UJIAN"],
             "narasi": (
-                "Itu dia rangkuman intinya. Sekarang yuk lanjut ke tab Kuis latihan "
-                "untuk menguji pemahamanmu. Semangat belajar!"
+                "Nah, sekarang kamu sudah pegang intisarinya. "
+                "Langsung lanjut ke tab Kuis latihan biar materinya nempel kuat!"
             ),
             "pose": 0,
         }
@@ -1155,53 +1327,208 @@ def _susun_narasi_dan_scene_motion(
     return naskah_lengkap, scenes
 
 
-def _ukur_durasi_audio_detik(ffmpeg_exe: str, mp3_path: Path) -> float:
-    """Mengukur durasi file MP3 dalam detik menggunakan output ffmpeg."""
+def _validasi_dan_rapikan_storyboard(teks_mentah: str) -> list[dict] | None:
+    """Mem-parse dan menormalisasi JSON storyboard video dari AI agar aman dirender tanpa teks tumpuk."""
+    teks = (teks_mentah or "").strip()
+    if not teks:
+        return None
+
+    teks_bersih = re.sub(r"^```(?:json)?\s*", "", teks, flags=re.IGNORECASE)
+    teks_bersih = re.sub(r"\s*```$", "", teks_bersih).strip()
+
+    data = None
     try:
-        res = subprocess.run(
-            [ffmpeg_exe, "-i", str(mp3_path)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=15,
+        data = json.loads(teks_bersih)
+    except json.JSONDecodeError:
+        cocok_obj = re.search(r"\{.*\}", teks_bersih, flags=re.DOTALL)
+        cocok_arr = re.search(r"\[.*\]", teks_bersih, flags=re.DOTALL)
+        kandidat = cocok_obj.group(0) if cocok_obj else (cocok_arr.group(0) if cocok_arr else None)
+        if kandidat:
+            try:
+                data = json.loads(kandidat)
+            except json.JSONDecodeError:
+                data = None
+
+    if isinstance(data, dict):
+        daftar_raw = data.get("scenes") or data.get("scene") or data.get("slide")
+    elif isinstance(data, list):
+        daftar_raw = data
+    else:
+        daftar_raw = None
+
+    if not isinstance(daftar_raw, list) or len(daftar_raw) < 3:
+        return None
+
+    layout_tengah_cadangan = ["kartu", "hp", "banding", "kartu"]
+    hasil: list[dict] = []
+    daftar_terpotong = daftar_raw[:6]
+    total_idx = len(daftar_terpotong)
+
+    for idx, item in enumerate(daftar_terpotong):
+        if not isinstance(item, dict):
+            continue
+
+        layout_mentah = str(item.get("layout", "")).strip().lower()
+        if idx == 0:
+            layout = "cover"
+        elif idx == total_idx - 1:
+            layout = "outro"
+        elif layout_mentah in {"kartu", "hp", "banding"}:
+            layout = layout_mentah
+        else:
+            layout = layout_tengah_cadangan[(idx - 1) % len(layout_tengah_cadangan)]
+
+        label_atas = _potong_kata_rapi(
+            _bersihkan_teks_slide(str(item.get("label_atas", "POIN MATERI"))), maks_kar=18
+        ).upper() or "POIN MATERI"
+
+        kata_utama = _potong_kata_rapi(
+            _bersihkan_teks_slide(str(item.get("kata_kunci_utama", "KONSEP INTI"))), maks_kar=22
+        ).upper() or "KONSEP INTI"
+
+        chip_mentah = item.get("daftar_chip") or []
+        if not isinstance(chip_mentah, list):
+            chip_mentah = [str(chip_mentah)]
+        chip_bersih: list[str] = []
+        for ch in chip_mentah[:3]:
+            teks_ch = _potong_kata_rapi(_bersihkan_teks_slide(str(ch)), maks_kar=24)
+            if teks_ch:
+                chip_bersih.append(teks_ch)
+        if not chip_bersih:
+            chip_bersih = [kata_utama.title()]
+
+        # Pastikan layout banding minimal punya 2 kartu perbandingan agar simetris
+        if layout == "banding" and len(chip_bersih) < 2:
+            layout = "kartu"
+
+        narasi = _bersihkan_teks_voiceover(str(item.get("narasi", "")))
+        if len(narasi.split()) < 4:
+            narasi = f"Perhatikan bagian {kata_utama.lower()}. " + ", ".join(chip_bersih) + "."
+
+        try:
+            pose = int(item.get("pose", idx % 4)) % 4
+        except (TypeError, ValueError):
+            pose = idx % 4
+
+        hasil.append(
+            {
+                "layout": layout,
+                "label_atas": label_atas,
+                "kata_kunci_utama": kata_utama,
+                "daftar_chip": chip_bersih,
+                "narasi": narasi,
+                "pose": pose,
+            }
         )
-        cocok = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", res.stderr or "")
-        if cocok:
-            jam = int(cocok.group(1))
-            menit = int(cocok.group(2))
-            detik = float(cocok.group(3))
-            total = jam * 3600 + menit * 60 + detik
-            if total > 0.5:
-                return total
-    except Exception:
-        pass
-    return 18.0
+
+    if len(hasil) < 3:
+        return None
+    hasil[0]["layout"] = "cover"
+    hasil[-1]["layout"] = "outro"
+    return hasil
 
 
-def _buat_latar_krem_dotgrid(lebar: int = 1280, tinggi: int = 720):
+def buat_storyboard_motion_ai(
+    teks_markdown: str,
+    judul_topik: str,
+    gaya: str,
+    api_key: str = "",
+    provider_name: str = "",
+    model_name: str = "",
+) -> tuple[list[dict], bool]:
+    """
+    Menyusun storyboard video explainer terstruktur memakai AI (anti-halusinasi) agar materi
+    tajam, narasi luwes seperti mentor, dan kata kunci layar ringkas. Otomatis fallback bila offline.
+    """
+    if api_key and provider_name and model_name and teks_markdown.strip():
+        topik_bersih = _bersihkan_teks_slide(judul_topik) or "Materi Belajar"
+        prompt = f"""Kamu adalah Sutradara Video Explainer Edukasi Bahasa Indonesia.
+Ubah ringkasan materi di bawah ini menjadi storyboard video motion grafis berisi 5 sampai 6 scene yang mengalir seperti mentor ramah menjelaskan ke pelajar.
+
+ATURAN WAJIB:
+1. ANTI-HALUSINASI: Gunakan HANYA fakta dan konsep yang ada pada ringkasan materi di bawah.
+2. PENYAMPAIAN NARASI ("narasi"):
+   - Pakai bahasa Indonesia lisan yang akrab, santai tapi cerdas (contoh: "Pernah penasaran kenapa...", "Bayangin begini...", "Nah, kuncinya ada di tiga hal ini...").
+   - DILARANG membaca daftar poin secara kaku atau menyebut simbol Markdown.
+   - Setiap scene 1-2 kalimat padat (sekitar 15-28 kata) supaya ritme video hidup dan tidak bertele-tele.
+3. TEKS LAYAR KHUSUS KATA KUNCI (ANTI-TUMPUK):
+   - "label_atas": 1-2 kata pendek HURUF BESAR (maks 16 huruf, contoh: "KONSEP INTI", "TAHAP 1 VS 2", "ISTILAH WAJIB").
+   - "kata_kunci_utama": MAKSIMAL 3 KATA HURUF BESAR (maks 20 huruf). Dilarang membuat kalimat panjang.
+   - "daftar_chip": 2 sampai 3 frasa kata kunci super singkat (2-4 kata, maks 22 huruf per chip).
+4. STRUKTUR 5-6 SCENE:
+   - Scene 1: layout "cover" (Hook pertanyaan menarik + topik utama)
+   - Scene 2: layout "kartu" (Inti konsep yang paling gampang dipahami)
+   - Scene 3: layout "hp" (3 poin kunci / langkah penting)
+   - Scene 4: layout "banding" (Perbandingan 2 sisi, sebab-akibat, atau analogi dari materi; wajib isi 2-3 chip)
+   - Scene 5: layout "kartu" atau "hp" (Istilah wajib hafal / detail penting)
+   - Scene terakhir: layout "outro" (Takeaway 1 kalimat + ajakan uji diri di tab Kuis latihan)
+5. Kembalikan HANYA JSON valid tanpa markdown pembungkus.
+
+Format JSON persis:
+{{
+  "scenes": [
+    {{
+      "layout": "cover",
+      "label_atas": "HOOK BELAJAR",
+      "kata_kunci_utama": "TOPIK SINGKAT",
+      "daftar_chip": ["KONSEP INTI", "CONTOH NYATA", "SIAP UJIAN"],
+      "narasi": "Kalimat hook yang ramah dan bikin penasaran...",
+      "pose": 2
+    }}
+  ]
+}}
+
+TOPIK: {topik_bersih} (Gaya: {gaya})
+RINGKASAN MATERI:
+\"\"\"
+{teks_markdown[:5000]}
+\"\"\"
+"""
+        sukses, hasil_raw = panggil_ai(
+            prompt=prompt,
+            api_key=api_key,
+            provider_name=provider_name,
+            model_name=model_name,
+            temperature=0.35,
+            json_mode=True,
+        )
+        if sukses:
+            scenes_ai = _validasi_dan_rapikan_storyboard(hasil_raw)
+            if scenes_ai:
+                return scenes_ai, True
+
+    _, scenes_fallback = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya)
+    return scenes_fallback, False
+
+
+def _buat_latar_krem_dotgrid(lebar: int = 960, tinggi: int = 540):
     """Membuat kanvas dasar krem terang (#FDF7EC) dengan pola dot grid halus."""
     kanvas = Image.new("RGB", (lebar, tinggi), "#FDF7EC")
     draw = ImageDraw.Draw(kanvas)
-    jarak = 28
-    for y in range(20, tinggi, jarak):
-        for x in range(20, lebar, jarak):
+    jarak = 24
+    for y in range(16, tinggi, jarak):
+        for x in range(16, lebar, jarak):
             draw.ellipse([x - 1, y - 1, x + 1, y + 1], fill="#E3D7C3")
     return kanvas
 
 
-def _buat_sprite_pixel_art(pose: int = 0):
+def _buat_sprite_pixel_art(
+    pose: int = 0,
+    mulut_terbuka: bool = False,
+    berkedip: bool = False,
+    skala: int = 9,
+):
     """
     Membuat karakter maskot 16-bit pixel art imut (pelajar bertopi wisuda)
-    lengkap dengan outline merah menyala (#EF233C) di sekeliling siluet.
+    lengkap dengan ekspresi mata berkedip, mulut berbicara, 4 pose, dan outline merah menyala (#EF233C).
     """
-    # Peta warna 16-bit: H=topi navy, G=emas rumbai, S=kulit hangat, E=mata gelap,
-    # M=senyum hangat, B=jaket biru indigo, Y=aksen kuning-oranye, W=kerah putih, P=celana navy, C=sepatu merah
     palet = {
         "H": (30, 41, 59, 255),
         "G": (245, 158, 11, 255),
         "S": (253, 213, 177, 255),
         "E": (15, 23, 42, 255),
         "M": (217, 119, 87, 255),
+        "R": (220, 58, 70, 255),
         "B": (67, 78, 230, 255),
         "Y": (251, 191, 36, 255),
         "W": (255, 255, 255, 255),
@@ -1209,83 +1536,111 @@ def _buat_sprite_pixel_art(pose: int = 0):
         "C": (239, 35, 60, 255),
     }
 
+    baris_mata_atas = ".....SSSSSSSS......." if berkedip else ".....SSESSESS......."
+    baris_mata_bawah = ".....SSMSSMSS......." if berkedip else ".....SSESSESS......."
+    if pose == 2 and not berkedip:
+        # Pose ceria sedikit menyipit senyum
+        baris_mata_bawah = ".....SSSSSSSS......."
+    baris_mulut = ".....SSSRRSSS......." if mulut_terbuka else ".....SSSMMSSS......."
+
     if pose == 1:
-        # Pose 1: Tangan kanan menunjuk ke arah kartu kata kunci
+        # Pose 1: Menunjuk ke arah kartu materi
         grid = [
-            "....HHHHHHHHHH....",
-            "..HHHHHHHHHHHHHH..",
-            "....HHHHHHHHHH....",
-            "...G...HHHH.......",
-            "...G.SSSSSSSS.....",
-            "....SSESSESS......",
-            "....SSESSESS......",
-            "....SSSMMSSS......",
-            ".....SSWWSS.......",
-            "....BBBBBBBBBB....",
-            "...BBBBYYYYBBBBSS.",
-            "..SSBBBYYYYBBB....",
-            "....BBBBBBBBBB....",
-            "....BBBBBBBBBB....",
-            ".....PPPPPPPP.....",
-            ".....PPPPPPPP.....",
-            ".....PPPPPPPP.....",
-            ".....PPP..PPP.....",
-            "....CCC....CCC....",
+            ".....HHHHHHHHHH.....",
+            "...HHHHHHHHHHHHHH...",
+            ".....HHHHHHHHHH.....",
+            "....G...HHHH........",
+            "....G.SSSSSSSS......",
+            baris_mata_atas,
+            baris_mata_bawah,
+            baris_mulut,
+            "......SSWWSS........",
+            ".....BBBBBBBBBB.....",
+            "....BBBBYYYYBBBBSS..",
+            "...SSBBBYYYYBBB.....",
+            ".....BBBBBBBBBB.....",
+            ".....BBBBBBBBBB.....",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPP..PPP......",
+            ".....CCC....CCC.....",
         ]
     elif pose == 2:
-        # Pose 2: Melambai ceria / antusias
+        # Pose 2: Melambai antusias
         grid = [
-            "....HHHHHHHHHH....",
-            "..HHHHHHHHHHHHHH..",
-            "....HHHHHHHHHH....",
-            "...G...HHHH.......",
-            "...G.SSSSSSSS.....",
-            "....SSESSESS......",
-            "....SSSSSSSS......",
-            "....SSSMMSSS......",
-            ".SS..SSWWSS.......",
-            "..SSBBBBBBBBBB....",
-            "....BBBYYYYBBBB...",
-            "....BBBYYYYBBBSS..",
-            "....BBBBBBBBBB....",
-            ".....PPPPPPPP.....",
-            ".....PPPPPPPP.....",
-            ".....PPPPPPPP.....",
-            ".....PPP..PPP.....",
-            "....CCC....CCC....",
-            "..................",
+            ".....HHHHHHHHHH.....",
+            "...HHHHHHHHHHHHHH...",
+            ".....HHHHHHHHHH.....",
+            "....G...HHHH........",
+            "....G.SSSSSSSS......",
+            baris_mata_atas,
+            baris_mata_bawah,
+            baris_mulut,
+            "..SS..SSWWSS........",
+            "...SSBBBBBBBBBB.....",
+            ".....BBBYYYYBBBB....",
+            ".....BBBYYYYBBBSS...",
+            ".....BBBBBBBBBB.....",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPP..PPP......",
+            ".....CCC....CCC.....",
+            "....................",
+        ]
+    elif pose == 3:
+        # Pose 3: Pose ide brilian dengan percik kuning-oranye di tangan
+        grid = [
+            ".....HHHHHHHHHH.....",
+            "...HHHHHHHHHHHHHH...",
+            ".....HHHHHHHHHH.....",
+            "....G...HHHH......Y.",
+            "....G.SSSSSSSS...YGY",
+            baris_mata_atas + "",
+            baris_mata_bawah[:-2] + "Y.",
+            baris_mulut[:-2] + "..",
+            "......SSWWSS....SS..",
+            ".....BBBBBBBBBBSS...",
+            "....BBBBYYYYBBBB....",
+            "...SSBBBYYYYBBB.....",
+            ".....BBBBBBBBBB.....",
+            ".....BBBBBBBBBB.....",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPP..PPP......",
+            ".....CCC....CCC.....",
         ]
     else:
-        # Pose 0: Berdiri ceria
+        # Pose 0: Berdiri ramah
         grid = [
-            "....HHHHHHHHHH....",
-            "..HHHHHHHHHHHHHH..",
-            "....HHHHHHHHHH....",
-            "...G...HHHH.......",
-            "...G.SSSSSSSS.....",
-            "....SSESSESS......",
-            "....SSESSESS......",
-            "....SSSMMSSS......",
-            ".....SSWWSS.......",
-            "....BBBBBBBBBB....",
-            "...BBBBYYYYBBBB...",
-            "..SSBBBYYYYBBBSS..",
-            "....BBBBBBBBBB....",
-            "....BBBBBBBBBB....",
-            ".....PPPPPPPP.....",
-            ".....PPPPPPPP.....",
-            ".....PPPPPPPP.....",
-            ".....PPP..PPP.....",
-            "....CCC....CCC....",
+            ".....HHHHHHHHHH.....",
+            "...HHHHHHHHHHHHHH...",
+            ".....HHHHHHHHHH.....",
+            "....G...HHHH........",
+            "....G.SSSSSSSS......",
+            baris_mata_atas,
+            baris_mata_bawah,
+            baris_mulut,
+            "......SSWWSS........",
+            ".....BBBBBBBBBB.....",
+            "....BBBBYYYYBBBB....",
+            "...SSBBBYYYYBBBSS...",
+            ".....BBBBBBBBBB.....",
+            ".....BBBBBBBBBB.....",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPPPPPPP......",
+            "......PPP..PPP......",
+            ".....CCC....CCC.....",
         ]
 
     baris_n = len(grid)
     kolom_n = len(grid[0])
-    # Tambahkan padding 2 piksel di sekeliling agar outline merah muat utuh
     spr = Image.new("RGBA", (kolom_n + 4, baris_n + 4), (0, 0, 0, 0))
     px = spr.load()
 
-    # Isi badan karakter dulu
     terisi = set()
     for y, baris in enumerate(grid):
         for x, ch in enumerate(baris):
@@ -1293,7 +1648,7 @@ def _buat_sprite_pixel_art(pose: int = 0):
                 px[x + 2, y + 2] = palet[ch]
                 terisi.add((x + 2, y + 2))
 
-    # Buat outline merah menyala 1 piksel mengelilingi siluet karakter
+    # Outline merah menyala 1 piksel mengelilingi siluet karakter
     outline_merah = (239, 35, 60, 255)
     for x, y in list(terisi):
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
@@ -1301,8 +1656,6 @@ def _buat_sprite_pixel_art(pose: int = 0):
             if (nx, ny) not in terisi:
                 px[nx, ny] = outline_merah
 
-    # Perbesar dengan NEAREST agar tampilan 16-bit tetap kotak tajam
-    skala = 13
     return spr.resize((spr.width * skala, spr.height * skala), Image.Resampling.NEAREST)
 
 
@@ -1316,26 +1669,81 @@ def _gambar_teks_pas_kotak(
     tebal: bool,
     warna: str,
 ) -> int:
-    """Menggambar satu baris teks yang otomatis menyesuaikan ukuran font agar tidak melewati batas kotak."""
-    teks_bersih = (teks or "").strip()
+    """Menggambar satu baris teks dengan auto-fit ukuran font agar rapi tanpa keluar kotak."""
+    teks_bersih = _potong_kata_rapi(teks, maks_kar=48)
     for ukuran in range(ukuran_awal, ukuran_min - 1, -2):
         font = _muat_font_slide(ukuran, tebal=tebal)
         bbox = draw.textbbox((0, 0), teks_bersih, font=font)
         if (bbox[2] - bbox[0]) <= lebar_maks:
             draw.text(posisi, teks_bersih, fill=warna, font=font)
-            return bbox[3] - bbox[1]
+            return bbox[3]
 
     font_min = _muat_font_slide(ukuran_min, tebal=tebal)
-    potong = teks_bersih
-    while len(potong) > 4:
-        kandidat = potong.rstrip() + "…"
+    kata_list = teks_bersih.split()
+    while len(kata_list) > 1:
+        kata_list.pop()
+        kandidat = " ".join(kata_list)
         bbox = draw.textbbox((0, 0), kandidat, font=font_min)
         if (bbox[2] - bbox[0]) <= lebar_maks:
             draw.text(posisi, kandidat, fill=warna, font=font_min)
-            return bbox[3] - bbox[1]
+            return bbox[3]
+
+    potong = teks_bersih
+    while len(potong) > 3:
+        bbox = draw.textbbox((0, 0), potong, font=font_min)
+        if (bbox[2] - bbox[0]) <= lebar_maks:
+            draw.text(posisi, potong, fill=warna, font=font_min)
+            return bbox[3]
         potong = potong[:-1]
-    draw.text(posisi, teks_bersih[:8], fill=warna, font=font_min)
-    return ukuran_min
+    draw.text(posisi, teks_bersih[:4], fill=warna, font=font_min)
+    return int(ukuran_min * 1.2)
+
+
+def _gambar_teks_bungkus_kotak(
+    draw,
+    posisi: tuple[int, int],
+    teks: str,
+    lebar_maks: int,
+    ukuran_awal: int,
+    ukuran_min: int,
+    tebal: bool,
+    warna: str,
+    maks_baris: int = 2,
+) -> int:
+    """Menggambar teks kata kunci maksimal 2 baris rapi di dalam kartu sempit (seperti kartu perbandingan)."""
+    teks_bersih = _potong_kata_rapi(teks, maks_kar=42)
+    kata = teks_bersih.split()
+    for ukuran in range(ukuran_awal, ukuran_min - 1, -2):
+        font = _muat_font_slide(ukuran, tebal=tebal)
+        baris_list: list[str] = []
+        baris_aktif = ""
+        for k in kata:
+            kandidat = f"{baris_aktif} {k}".strip()
+            bbox = draw.textbbox((0, 0), kandidat, font=font)
+            if (bbox[2] - bbox[0]) <= lebar_maks:
+                baris_aktif = kandidat
+            else:
+                if baris_aktif:
+                    baris_list.append(baris_aktif)
+                baris_aktif = k
+        if baris_aktif:
+            baris_list.append(baris_aktif)
+
+        if len(baris_list) <= maks_baris:
+            # Cek tiap baris muat lebar
+            semua_muat = all(
+                (draw.textbbox((0, 0), b, font=font)[2] - draw.textbbox((0, 0), b, font=font)[0]) <= lebar_maks
+                for b in baris_list
+            )
+            if semua_muat:
+                y_cur = posisi[1]
+                tinggi_baris = int(ukuran * 1.32)
+                for b in baris_list:
+                    draw.text((posisi[0], y_cur), b, fill=warna, font=font)
+                    y_cur += tinggi_baris
+                return y_cur - posisi[1]
+
+    return _gambar_teks_pas_kotak(draw, posisi, teks_bersih, lebar_maks, ukuran_min, max(12, ukuran_min - 4), tebal, warna)
 
 
 def _ease_out_cubic(t: float) -> float:
@@ -1344,10 +1752,27 @@ def _ease_out_cubic(t: float) -> float:
     return 1.0 - (1.0 - t_clamp) ** 3
 
 
+def _ease_out_back(t: float) -> float:
+    """Kurva spring overshoot halus agar kartu kata kunci terasa hidup seperti motion graphics pro."""
+    t_clamp = max(0.0, min(1.0, t))
+    c1 = 1.35
+    c3 = c1 + 1.0
+    return 1.0 + c3 * ((t_clamp - 1.0) ** 3) + c1 * ((t_clamp - 1.0) ** 2)
+
+
+def _gambar_panah_kanan(draw, cx: int, cy: int, ukuran: int, warna: str) -> None:
+    """Menggambar chevron '>' geometris mulus agar tidak bergantung pada glif Unicode."""
+    draw.line(
+        [(cx - ukuran // 2, cy - ukuran), (cx + ukuran // 2, cy), (cx - ukuran // 2, cy + ukuran)],
+        fill=warna,
+        width=4,
+    )
+
+
 def _render_frame_motion(
     latar_dasar,
     logo_mini,
-    sprites_pixel: list,
+    sprites_pixel: dict,
     scene: dict,
     indeks_scene: int,
     total_scene: int,
@@ -1355,12 +1780,12 @@ def _render_frame_motion(
     progres_total: float,
     waktu_detik: float,
 ):
-    """Merender 1 frame motion grafis 1280x720 dengan elemen terpisah rapi & bebas tumpuk."""
+    """Merender 1 frame motion grafis 960x540 30 FPS dengan animasi kaya & bebas tumpuk."""
     frame = latar_dasar.copy()
     draw = ImageDraw.Draw(frame)
     lebar, tinggi = frame.size
 
-    # Warna palet sesuai brief visual pengguna
+    # Palet warna sesuai arahan visual pengguna
     merah = "#EF233C"
     kuning_lembut = "#FEF08A"
     kuning_oranye = "#FBBF24"
@@ -1370,189 +1795,286 @@ def _render_frame_motion(
 
     # 1. Top bar: Logo mini kiri & indikator scene kanan
     if logo_mini is not None:
-        frame.paste(logo_mini, (52, 24), logo_mini)
+        frame.paste(logo_mini, (38, 16), logo_mini)
     else:
-        _gambar_teks_pas_kotak(draw, (52, 30), "StudyBuddy AI", 240, 26, 20, True, tinta_gelap)
+        _gambar_teks_pas_kotak(draw, (38, 22), "StudyBuddy AI", 180, 20, 16, True, tinta_gelap)
 
     teks_scene = f"{indeks_scene + 1:02d} / {total_scene:02d}"
-    draw.rounded_rectangle([lebar - 166, 28, lebar - 52, 68], radius=20, fill="#FFFFFF", outline="#E2E8F0", width=2)
-    font_nav = _muat_font_slide(18, tebal=True)
+    draw.rounded_rectangle([lebar - 126, 18, lebar - 38, 48], radius=15, fill="#FFFFFF", outline="#E2E8F0", width=2)
+    font_nav = _muat_font_slide(14, tebal=True)
     bbox_nav = draw.textbbox((0, 0), teks_scene, font=font_nav)
     draw.text(
-        (lebar - 109 - (bbox_nav[2] - bbox_nav[0]) // 2, 37),
+        (lebar - 82 - (bbox_nav[2] - bbox_nav[0]) // 2, 24),
         teks_scene,
         fill=merah,
         font=font_nav,
     )
 
-    # 2. Zona kiri (x=60..420): Efek grafis kuning-oranye lembut + Karakter 16-bit pixel art outline merah
-    pusat_x, pusat_y = 245, 392
-    denyut = int(8 * math.sin(waktu_detik * 3.0))
+    # 2. Zona kiri (x=34..326): Efek grafis kuning-oranye + Maskot 16-bit bicara/berkedip + Equalizer
+    pusat_x, pusat_y = 180, 264
+    denyut = int(6 * math.sin(waktu_detik * 3.2))
     draw.ellipse(
-        [pusat_x - 142 - denyut, pusat_y - 142 - denyut, pusat_x + 142 + denyut, pusat_y + 142 + denyut],
+        [pusat_x - 98 - denyut, pusat_y - 98 - denyut, pusat_x + 98 + denyut, pusat_y + 98 + denyut],
         fill=kuning_lembut,
     )
     draw.ellipse(
-        [pusat_x - 106 + denyut // 2, pusat_y - 106 + denyut // 2, pusat_x + 106 - denyut // 2, pusat_y + 106 - denyut // 2],
+        [pusat_x - 72 + denyut // 2, pusat_y - 72 + denyut // 2, pusat_x + 72 - denyut // 2, pusat_y + 72 - denyut // 2],
         fill=oranye_lembut,
     )
-    # Partikel geometris mengambang
-    sudut_p = waktu_detik * 1.4
-    p1_x = pusat_x - 150 + int(10 * math.cos(sudut_p))
-    p1_y = pusat_y - 155 + int(10 * math.sin(sudut_p))
-    draw.rounded_rectangle([p1_x, p1_y, p1_x + 26, p1_y + 26], radius=7, fill=kuning_oranye)
-    p2_x = pusat_x + 135 + int(8 * math.sin(sudut_p + 1.2))
-    p2_y = pusat_y + 115 + int(8 * math.cos(sudut_p + 1.2))
-    draw.ellipse([p2_x, p2_y, p2_x + 22, p2_y + 22], fill=merah)
 
-    # Animasi mantul halus & pergantian pose karakter pixel art
-    pose_dasar = scene.get("pose", 0)
-    if int(waktu_detik * 2.2) % 2 == 1 and pose_dasar != 0:
-        pose_aktif = pose_dasar
-    else:
-        pose_aktif = 0 if int(waktu_detik * 2.2) % 3 == 0 else pose_dasar
-    sprite = sprites_pixel[pose_aktif % len(sprites_pixel)]
-    lompat_y = int(10 * math.sin(waktu_detik * 4.2))
-    # Bayangan elips di bawah kaki karakter
-    draw.ellipse([pusat_x - 75, pusat_y + 136, pusat_x + 75, pusat_y + 158], fill="#E7DCC9")
+    # Partikel geometris mengambang halus (kotak kuning, lingkaran merah, & bintang '+')
+    sudut_p = waktu_detik * 1.5
+    p1_x = pusat_x - 108 + int(8 * math.cos(sudut_p))
+    p1_y = pusat_y - 110 + int(8 * math.sin(sudut_p))
+    draw.rounded_rectangle([p1_x, p1_y, p1_x + 18, p1_y + 18], radius=5, fill=kuning_oranye)
+    p2_x = pusat_x + 96 + int(7 * math.sin(sudut_p + 1.2))
+    p2_y = pusat_y + 74 + int(7 * math.cos(sudut_p + 1.2))
+    draw.ellipse([p2_x, p2_y, p2_x + 16, p2_y + 16], fill=merah)
+    p3_x = pusat_x + 98 + int(6 * math.cos(sudut_p * 1.3))
+    p3_y = pusat_y - 96 + int(6 * math.sin(sudut_p * 1.3))
+    draw.rounded_rectangle([p3_x - 7, p3_y - 2, p3_x + 7, p3_y + 2], radius=1, fill=kuning_oranye)
+    draw.rounded_rectangle([p3_x - 2, p3_y - 7, p3_x + 2, p3_y + 7], radius=1, fill=kuning_oranye)
+
+    # Animasi mantul, berkedip, dan bicara pada karakter 16-bit
+    pose_dasar = scene.get("pose", 0) % 4
+    pose_aktif = pose_dasar if int(waktu_detik * 2.0) % 2 == 1 else (0 if int(waktu_detik * 2.0) % 3 == 0 else pose_dasar)
+    mulut_terbuka = (int(waktu_detik * 7.5) % 3 == 1) and (0.04 < progres_scene < 0.96)
+    berkedip = (waktu_detik % 3.2) > 3.04
+    sprite = sprites_pixel.get((pose_aktif, mulut_terbuka, berkedip)) or sprites_pixel[(0, False, False)]
+
+    gelombang = math.sin(waktu_detik * 4.5)
+    lompat_y = int(7 * gelombang)
+    bay_w = int(56 - 6 * gelombang)
+    draw.ellipse([pusat_x - bay_w, pusat_y + 106, pusat_x + bay_w, pusat_y + 120], fill="#E7DCC9")
     sx = pusat_x - sprite.width // 2
-    sy = pusat_y - sprite.height // 2 - 12 + lompat_y
+    sy = pusat_y - sprite.height // 2 - 8 + lompat_y
     frame.paste(sprite, (sx, sy), sprite)
 
-    # 3. Zona kanan (x=465..1224): Elemen UI Modern Bersih (Kartu Putih / Mockup HP)
-    masuk = _ease_out_cubic(min(1.0, progres_scene / 0.24))
-    geser_y = int((1.0 - masuk) * 42)
+    # Equalizer gelombang suara animasi di bawah maskot
+    eq_x1, eq_y1, eq_x2, eq_y2 = 104, 404, 256, 442
+    draw.rounded_rectangle([eq_x1, eq_y1, eq_x2, eq_y2], radius=19, fill="#FFFFFF", outline="#EFE6D5", width=2)
+    draw.ellipse([eq_x1 + 14, eq_y1 + 14, eq_x1 + 24, eq_y1 + 24], fill=merah)
+    mid_eq_y = (eq_y1 + eq_y2) // 2
+    for idx_bar in range(7):
+        bx = eq_x1 + 40 + idx_bar * 15
+        amp = abs(math.sin(waktu_detik * (6.2 + idx_bar * 0.7) + idx_bar * 0.85))
+        setengah_h = 4 + int(amp * 10)
+        warna_bar = merah if idx_bar % 2 == 0 else kuning_oranye
+        draw.rounded_rectangle([bx, mid_eq_y - setengah_h, bx + 6, mid_eq_y + setengah_h], radius=3, fill=warna_bar)
+
+    # 3. Zona kanan (x=348..922): 4 variasi layout UI modern bersih
+    masuk = _ease_out_back(min(1.0, progres_scene / 0.22))
+    geser_y = int((1.0 - masuk) * 28)
+    layout = scene.get("layout", "kartu")
     daftar_chip = scene.get("daftar_chip", [])[:3]
 
-    if scene.get("layout") == "hp":
-        # Mockup HP modern bersih di sisi kanan
-        hp_x1, hp_y1, hp_x2, hp_y2 = 590, 96 + geser_y, 1090, 622 + geser_y
-        # Bayangan HP
-        draw.rounded_rectangle([hp_x1 + 10, hp_y1 + 12, hp_x2 + 10, hp_y2 + 12], radius=44, fill="#E5DEC9")
-        # Bodi bezel gelap modern
-        draw.rounded_rectangle([hp_x1, hp_y1, hp_x2, hp_y2], radius=44, fill="#18181B", outline="#3F3F46", width=3)
-        # Layar putih bersih di dalam HP
-        layar_x1, layar_y1, layar_x2, layar_y2 = hp_x1 + 16, hp_y1 + 16, hp_x2 - 16, hp_y2 - 16
-        draw.rounded_rectangle([layar_x1, layar_y1, layar_x2, layar_y2], radius=32, fill="#FFFFFF")
-        # Dynamic island di atas layar HP
-        draw.rounded_rectangle([hp_x1 + 185, layar_y1 + 10, hp_x2 - 185, layar_y1 + 28], radius=9, fill="#18181B")
+    if layout == "hp":
+        # Mockup HP modern bersih
+        hp_x1, hp_y1, hp_x2, hp_y2 = 445, 70 + geser_y, 825, 464 + geser_y
+        draw.rounded_rectangle([hp_x1 + 8, hp_y1 + 10, hp_x2 + 8, hp_y2 + 10], radius=34, fill="#E5DEC9")
+        draw.rounded_rectangle([hp_x1, hp_y1, hp_x2, hp_y2], radius=34, fill="#18181B", outline="#3F3F46", width=3)
+        layar_x1, layar_y1, layar_x2, layar_y2 = hp_x1 + 12, hp_y1 + 12, hp_x2 - 12, hp_y2 - 12
+        draw.rounded_rectangle([layar_x1, layar_y1, layar_x2, layar_y2], radius=24, fill="#FFFFFF")
+        draw.rounded_rectangle([hp_x1 + 135, layar_y1 + 8, hp_x2 - 135, layar_y1 + 21], radius=6, fill="#18181B")
 
-        # Konten di dalam layar HP (berjarak rapi, bebas tumpuk)
-        pad_x = layar_x1 + 28
-        lebar_dalam = (layar_x2 - layar_x1) - 56
+        pad_x = layar_x1 + 22
+        lebar_dalam = (layar_x2 - layar_x1) - 44
 
-        # Badge kategori kuning-oranye lembut
-        draw.rounded_rectangle([pad_x, layar_y1 + 48, pad_x + 195, layar_y1 + 80], radius=16, fill=kuning_lembut)
-        _gambar_teks_pas_kotak(draw, (pad_x + 16, layar_y1 + 54), scene["label_atas"], 165, 16, 13, True, "#9A3412")
+        draw.rounded_rectangle([pad_x, layar_y1 + 34, pad_x + 154, layar_y1 + 58], radius=12, fill=kuning_lembut)
+        _gambar_teks_pas_kotak(draw, (pad_x + 12, layar_y1 + 38), scene["label_atas"], 130, 12, 10, True, "#9A3412")
 
-        # Kata kunci utama merah menyala
         h_utama = _gambar_teks_pas_kotak(
-            draw, (pad_x, layar_y1 + 96), scene["kata_kunci_utama"], lebar_dalam, 38, 22, True, merah
+            draw, (pad_x, layar_y1 + 70), scene["kata_kunci_utama"], lebar_dalam, 28, 18, True, merah
         )
-        # Garis stabilo kuning-oranye memanjang animasi
-        garis_w = int(min(180, lebar_dalam) * _ease_out_cubic(min(1.0, progres_scene / 0.35)))
-        y_garis = layar_y1 + 96 + h_utama + 18
-        draw.rounded_rectangle([pad_x, y_garis, pad_x + max(18, garis_w), y_garis + 7], radius=4, fill=kuning_oranye)
+        garis_w = int(min(140, lebar_dalam) * _ease_out_cubic(min(1.0, progres_scene / 0.32)))
+        y_garis = layar_y1 + 70 + h_utama + 12
+        draw.rounded_rectangle([pad_x, y_garis, pad_x + max(16, garis_w), y_garis + 5], radius=3, fill=kuning_oranye)
 
-        # 3 Kartu kata kunci di dalam layar HP (muncul bertahap)
-        y_kartu = y_garis + 28
+        y_kartu = y_garis + 20
         for idx_c, chip_teks in enumerate(daftar_chip):
-            ambang = 0.16 + idx_c * 0.16
+            ambang = 0.14 + idx_c * 0.15
             if progres_scene < ambang:
                 continue
-            muncul = _ease_out_cubic((progres_scene - ambang) / 0.16)
-            geser_x = int((1.0 - muncul) * 26)
+            muncul = _ease_out_back((progres_scene - ambang) / 0.15)
+            geser_x = int((1.0 - muncul) * 20)
             draw.rounded_rectangle(
-                [pad_x + geser_x, y_kartu, layar_x2 - 28 + geser_x, y_kartu + 68],
-                radius=16,
+                [pad_x + geser_x, y_kartu, layar_x2 - 22 + geser_x, y_kartu + 52],
+                radius=12,
                 fill="#FDF7EC",
                 outline="#FDE68A",
                 width=2,
             )
-            # Nomor/titik aksen merah menyala
-            draw.ellipse([pad_x + 16 + geser_x, y_kartu + 22, pad_x + 40 + geser_x, y_kartu + 46], fill=merah)
-            font_num = _muat_font_slide(15, tebal=True)
-            draw.text((pad_x + 23 + geser_x, y_kartu + 24), str(idx_c + 1), fill="#FFFFFF", font=font_num)
+            draw.ellipse([pad_x + 12 + geser_x, y_kartu + 16, pad_x + 32 + geser_x, y_kartu + 36], fill=merah)
+            font_num = _muat_font_slide(12, tebal=True)
+            draw.text((pad_x + 18 + geser_x, y_kartu + 18), str(idx_c + 1), fill="#FFFFFF", font=font_num)
             _gambar_teks_pas_kotak(
                 draw,
-                (pad_x + 54 + geser_x, y_kartu + 20),
+                (pad_x + 42 + geser_x, y_kartu + 15),
                 chip_teks,
-                lebar_dalam - 68,
-                22,
-                16,
+                lebar_dalam - 54,
+                18,
+                13,
                 True,
                 tinta_gelap,
             )
-            y_kartu += 84
-    else:
-        # Kartu putih modern bersih di sisi kanan
-        kx1, ky1, kx2, ky2 = 468, 118 + geser_y, 1224, 608 + geser_y
-        # Bayangan kartu
-        draw.rounded_rectangle([kx1 + 10, ky1 + 12, kx2 + 10, ky2 + 12], radius=28, fill="#E7DCC9")
-        # Kartu putih utama
-        draw.rounded_rectangle([kx1, ky1, kx2, ky2], radius=28, fill="#FFFFFF", outline="#EFE6D5", width=2)
-        # Garis aksen atas di dalam kartu (merah -> kuning-oranye)
-        draw.rounded_rectangle([kx1 + 36, ky1 + 28, kx1 + 150, ky1 + 36], radius=4, fill=merah)
-        draw.rounded_rectangle([kx1 + 158, ky1 + 28, kx1 + 230, ky1 + 36], radius=4, fill=kuning_oranye)
+            y_kartu += 62
 
-        pad_x = kx1 + 42
-        lebar_dalam = (kx2 - kx1) - 84
+    elif layout == "banding":
+        # Layout Perbandingan 2-Kolom Modern + Connector
+        hx1, hy1, hx2, hy2 = 348, 72 + geser_y, 922, 184 + geser_y
+        draw.rounded_rectangle([hx1 + 8, hy1 + 9, hx2 + 8, hy2 + 9], radius=22, fill="#E7DCC9")
+        draw.rounded_rectangle([hx1, hy1, hx2, hy2], radius=22, fill="#FFFFFF", outline="#EFE6D5", width=2)
+        draw.rounded_rectangle([hx1 + 26, hy1 + 16, hx1 + 110, hy1 + 22], radius=3, fill=merah)
+        draw.rounded_rectangle([hx1 + 116, hy1 + 16, hx1 + 170, hy1 + 22], radius=3, fill=kuning_oranye)
 
-        # Badge kategori kuning-oranye lembut
-        draw.rounded_rectangle([pad_x, ky1 + 58, pad_x + 250, ky1 + 94], radius=18, fill=kuning_lembut)
-        _gambar_teks_pas_kotak(draw, (pad_x + 18, ky1 + 66), scene["label_atas"], 214, 18, 14, True, "#9A3412")
-
-        # Kata kunci utama besar warna merah menyala
+        draw.rounded_rectangle([hx1 + 26, hy1 + 32, hx1 + 210, hy1 + 56], radius=12, fill=kuning_lembut)
+        _gambar_teks_pas_kotak(draw, (hx1 + 38, hy1 + 36), scene["label_atas"], 160, 13, 10, True, "#9A3412")
         h_utama = _gambar_teks_pas_kotak(
-            draw, (pad_x, ky1 + 114), scene["kata_kunci_utama"], lebar_dalam, 54, 28, True, merah
+            draw, (hx1 + 26, hy1 + 64), scene["kata_kunci_utama"], (hx2 - hx1) - 52, 30, 18, True, merah
         )
-        # Garis stabilo kuning-oranye animasi
-        garis_w = int(min(260, lebar_dalam) * _ease_out_cubic(min(1.0, progres_scene / 0.35)))
-        y_garis = ky1 + 114 + h_utama + 22
-        draw.rounded_rectangle([pad_x, y_garis, pad_x + max(24, garis_w), y_garis + 8], radius=4, fill=kuning_oranye)
+        garis_w = int(180 * _ease_out_cubic(min(1.0, progres_scene / 0.30)))
+        draw.rounded_rectangle(
+            [hx1 + 26, hy1 + 64 + h_utama + 8, hx1 + 26 + max(18, garis_w), hy1 + 64 + h_utama + 13],
+            radius=3,
+            fill=kuning_oranye,
+        )
 
-        # Deretan kartu kata kunci bersih (maks 3 item berjarak rapi)
-        y_chip = y_garis + 34
+        # Dua kartu perbandingan sejajar
+        kol_y1, kol_y2 = 200, 390
+        kartu_kiri_tampil = progres_scene >= 0.12
+        kartu_kanan_tampil = progres_scene >= 0.28
+
+        if kartu_kiri_tampil:
+            m1 = _ease_out_back((progres_scene - 0.12) / 0.16)
+            gy1 = int((1.0 - m1) * 20)
+            kx1, kx2 = 348, 622
+            draw.rounded_rectangle([kx1 + 7, kol_y1 + gy1 + 8, kx2 + 7, kol_y2 + gy1 + 8], radius=20, fill="#E7DCC9")
+            draw.rounded_rectangle([kx1, kol_y1 + gy1, kx2, kol_y2 + gy1], radius=20, fill="#FFFFFF", outline="#EFE6D5", width=2)
+            draw.rounded_rectangle([kx1 + 22, kol_y1 + gy1 + 22, kx1 + 70, kol_y1 + gy1 + 48], radius=13, fill=merah)
+            _gambar_teks_pas_kotak(draw, (kx1 + 36, kol_y1 + gy1 + 26), "01", 32, 14, 12, True, "#FFFFFF")
+            _gambar_teks_bungkus_kotak(
+                draw,
+                (kx1 + 22, kol_y1 + gy1 + 68),
+                daftar_chip[0] if daftar_chip else "POIN SATU",
+                (kx2 - kx1) - 44,
+                24,
+                16,
+                True,
+                tinta_gelap,
+                maks_baris=2,
+            )
+            draw.rounded_rectangle([kx1 + 22, kol_y2 + gy1 - 22, kx2 - 22, kol_y2 + gy1 - 16], radius=3, fill=kuning_lembut)
+
+        if kartu_kanan_tampil:
+            m2 = _ease_out_back((progres_scene - 0.28) / 0.16)
+            gy2 = int((1.0 - m2) * 20)
+            kx1, kx2 = 648, 922
+            draw.rounded_rectangle([kx1 + 7, kol_y1 + gy2 + 8, kx2 + 7, kol_y2 + gy2 + 8], radius=20, fill="#E7DCC9")
+            draw.rounded_rectangle([kx1, kol_y1 + gy2, kx2, kol_y2 + gy2], radius=20, fill="#FFFFFF", outline="#EFE6D5", width=2)
+            draw.rounded_rectangle([kx1 + 22, kol_y1 + gy2 + 22, kx1 + 70, kol_y1 + gy2 + 48], radius=13, fill=kuning_oranye)
+            _gambar_teks_pas_kotak(draw, (kx1 + 36, kol_y1 + gy2 + 26), "02", 32, 14, 12, True, "#FFFFFF")
+            _gambar_teks_bungkus_kotak(
+                draw,
+                (kx1 + 22, kol_y1 + gy2 + 68),
+                daftar_chip[1] if len(daftar_chip) > 1 else "POIN DUA",
+                (kx2 - kx1) - 44,
+                24,
+                16,
+                True,
+                tinta_gelap,
+                maks_baris=2,
+            )
+            draw.rounded_rectangle([kx1 + 22, kol_y2 + gy2 - 22, kx2 - 22, kol_y2 + gy2 - 16], radius=3, fill="#FEE2E2")
+
+            # Lencana panah penghubung di tengah
+            draw.ellipse([616, 276, 654, 314], fill=kuning_oranye, outline="#FFFFFF", width=3)
+            _gambar_panah_kanan(draw, 635, 295, 7, merah)
+
+        if len(daftar_chip) >= 3 and progres_scene >= 0.44:
+            m3 = _ease_out_back((progres_scene - 0.44) / 0.16)
+            gy3 = int((1.0 - m3) * 16)
+            draw.rounded_rectangle([355, 412 + gy3, 928, 464 + gy3], radius=16, fill="#E7DCC9")
+            draw.rounded_rectangle([348, 406 + gy3, 922, 458 + gy3], radius=16, fill="#FFFFFF", outline="#FDE68A", width=2)
+            draw.ellipse([368, 424 + gy3, 384, 440 + gy3], fill=merah)
+            _gambar_teks_pas_kotak(draw, (398, 420 + gy3), daftar_chip[2], 500, 20, 14, True, tinta_gelap)
+
+    else:
+        # Layout Kartu Putih Modern (Cover, Kartu, Outro)
+        kx1, ky1, kx2, ky2 = 348, 74 + geser_y, 922, 464 + geser_y
+        draw.rounded_rectangle([kx1 + 8, ky1 + 10, kx2 + 8, ky2 + 10], radius=22, fill="#E7DCC9")
+        draw.rounded_rectangle([kx1, ky1, kx2, ky2], radius=22, fill="#FFFFFF", outline="#EFE6D5", width=2)
+        draw.rounded_rectangle([kx1 + 28, ky1 + 18, kx1 + 114, ky1 + 24], radius=3, fill=merah)
+        draw.rounded_rectangle([kx1 + 120, ky1 + 18, kx1 + 178, ky1 + 24], radius=3, fill=kuning_oranye)
+
+        if layout in {"cover", "outro"}:
+            # Aksen geometris pojok kanan atas yang aman dan tidak menyentuh teks
+            draw.ellipse([kx2 - 72, ky1 + 20, kx2 - 24, ky1 + 68], fill=kuning_lembut)
+            draw.ellipse([kx2 - 52, ky1 + 36, kx2 - 22, ky1 + 66], fill=oranye_lembut)
+            draw.ellipse([kx2 - 82, ky1 + 56, kx2 - 66, ky1 + 72], fill=merah)
+
+        pad_x = kx1 + 30
+        lebar_dalam = (kx2 - kx1) - 60
+
+        draw.rounded_rectangle([pad_x, ky1 + 38, pad_x + 190, ky1 + 66], radius=14, fill=kuning_lembut)
+        _gambar_teks_pas_kotak(draw, (pad_x + 14, ky1 + 43), scene["label_atas"], 162, 14, 11, True, "#9A3412")
+
+        ukuran_judul = 40 if layout in {"cover", "outro"} else 36
+        h_utama = _gambar_teks_pas_kotak(
+            draw, (pad_x, ky1 + 80), scene["kata_kunci_utama"], lebar_dalam, ukuran_judul, 22, True, merah
+        )
+        garis_w = int(min(210, lebar_dalam) * _ease_out_cubic(min(1.0, progres_scene / 0.32)))
+        y_garis = ky1 + 80 + h_utama + 14
+        draw.rounded_rectangle([pad_x, y_garis, pad_x + max(20, garis_w), y_garis + 6], radius=3, fill=kuning_oranye)
+
+        y_chip = y_garis + 22
         for idx_c, chip_teks in enumerate(daftar_chip):
-            ambang = 0.16 + idx_c * 0.16
+            ambang = 0.14 + idx_c * 0.15
             if progres_scene < ambang:
                 continue
-            muncul = _ease_out_cubic((progres_scene - ambang) / 0.16)
-            geser_x = int((1.0 - muncul) * 32)
+            muncul = _ease_out_back((progres_scene - ambang) / 0.15)
+            geser_x = int((1.0 - muncul) * 24)
             draw.rounded_rectangle(
-                [pad_x + geser_x, y_chip, kx2 - 42 + geser_x, y_chip + 66],
-                radius=16,
+                [pad_x + geser_x, y_chip, kx2 - 30 + geser_x, y_chip + 52],
+                radius=13,
                 fill="#FDF7EC",
                 outline="#FDE68A",
                 width=2,
             )
-            # Pita kiri kecil merah menyala
             draw.rounded_rectangle(
-                [pad_x + 14 + geser_x, y_chip + 16, pad_x + 22 + geser_x, y_chip + 50],
-                radius=4,
+                [pad_x + 12 + geser_x, y_chip + 12, pad_x + 18 + geser_x, y_chip + 40],
+                radius=3,
                 fill=merah,
             )
             _gambar_teks_pas_kotak(
                 draw,
-                (pad_x + 38 + geser_x, y_chip + 18),
+                (pad_x + 30 + geser_x, y_chip + 13),
                 chip_teks,
-                lebar_dalam - 56,
-                26,
-                18,
+                lebar_dalam - 44,
+                21,
+                14,
                 True,
                 tinta_gelap,
             )
-            y_chip += 82
+            y_chip += 62
 
-    # 4. Progress bar bawah (kuning-oranye -> merah menyala)
-    bar_x1, bar_y1, bar_x2, bar_y2 = 56, 668, lebar - 56, 678
-    draw.rounded_rectangle([bar_x1, bar_y1, bar_x2, bar_y2], radius=5, fill="#EAE0CE")
-    isi_w = int((bar_x2 - bar_x1) * max(0.02, min(1.0, progres_total)))
-    draw.rounded_rectangle([bar_x1, bar_y1, bar_x1 + isi_w, bar_y2], radius=5, fill=merah)
-    draw.ellipse([bar_x1 + isi_w - 8, bar_y1 - 3, bar_x1 + isi_w + 8, bar_y2 + 3], fill=kuning_oranye)
+    # 4. Progress bar tersegmen per-bab di bawah layar
     _gambar_teks_pas_kotak(
-        draw, (56, 642), "StudyBuddy AI · Ringkasan Motion Grafis", 460, 16, 14, False, tinta_abu
+        draw, (38, 484), "StudyBuddy AI · Motion Grafis 30 FPS", 340, 13, 11, False, tinta_abu
     )
+    bar_x1, bar_y1, bar_x2, bar_y2 = 38, 508, lebar - 38, 516
+    gap_seg = 8
+    total_w_bar = bar_x2 - bar_x1 - gap_seg * max(0, total_scene - 1)
+    seg_w = max(20, total_w_bar // max(1, total_scene))
+    for i_seg in range(total_scene):
+        sx1 = bar_x1 + i_seg * (seg_w + gap_seg)
+        sx2 = bar_x2 if i_seg == total_scene - 1 else sx1 + seg_w
+        draw.rounded_rectangle([sx1, bar_y1, sx2, bar_y2], radius=4, fill="#EAE0CE")
+        if i_seg < indeks_scene:
+            draw.rounded_rectangle([sx1, bar_y1, sx2, bar_y2], radius=4, fill=merah)
+        elif i_seg == indeks_scene:
+            isi_seg = max(8, int((sx2 - sx1) * max(0.04, min(1.0, progres_scene))))
+            draw.rounded_rectangle([sx1, bar_y1, sx1 + isi_seg, bar_y2], radius=4, fill=merah)
+            draw.ellipse([sx1 + isi_seg - 6, bar_y1 - 2, sx1 + isi_seg + 6, bar_y2 + 2], fill=kuning_oranye)
 
     return frame
 
@@ -1564,37 +2086,66 @@ def buat_video_ringkasan(
     label_suara: str = "Gadis (Wanita)",
     voiceover_bytes_ada: bytes | None = None,
     voiceover_info_ada: str | None = None,
-) -> tuple[bytes | None, str | None, str, bytes | None, str | None]:
+    durasi_scene_ada: list[float] | None = None,
+    storyboard_scenes: list[dict] | None = None,
+    pakai_ai_storyboard: bool = False,
+    api_key: str = "",
+    provider_name: str = "",
+    model_name: str = "",
+) -> tuple[bytes | None, str | None, str, bytes | None, str | None, list[float] | None, list[dict], bool]:
     """
-    Membuat video motion grafis HD 720p (.mp4) dari voice over fitur suara
-    (gaya krem dot grid, aksen merah menyala & kuning-oranye, pixel art 16-bit + kartu/HP modern).
-    Mengembalikan: (mp4_bytes, error_msg, info_video, audio_bytes_terpakai, info_audio).
+    Membuat video motion grafis 540p 30 FPS (.mp4) ramah semua perangkat dengan transisi halus,
+    storyboard AI, dan sinkronisasi suara per-scene.
     """
     if Image is None or ImageDraw is None or ImageFont is None:
-        return None, "Library `Pillow` belum terpasang untuk menggambar motion grafis.", "", None, None
+        return (
+            None,
+            "Library `Pillow` belum terpasang untuk menggambar motion grafis.",
+            "",
+            None,
+            None,
+            None,
+            [],
+            False,
+        )
 
-    ffmpeg_exe = None
-    if imageio_ffmpeg is not None:
-        try:
-            ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        except Exception:
-            ffmpeg_exe = None
+    ffmpeg_exe = _dapatkan_ffmpeg_exe()
     if not ffmpeg_exe:
-        ffmpeg_exe = shutil.which("ffmpeg")
-    if not ffmpeg_exe:
-        return None, "Mesin `ffmpeg` (`imageio-ffmpeg`) belum tersedia untuk merender video MP4.", "", None, None
+        return (
+            None,
+            "Mesin `ffmpeg` (`imageio-ffmpeg`) belum tersedia untuk merender video MP4.",
+            "",
+            None,
+            None,
+            None,
+            [],
+            False,
+        )
 
-    naskah_vo, scenes = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya)
-    if not scenes or not naskah_vo:
-        return None, "Ringkasan kosong sehingga video motion grafis tidak dapat dibuat.", "", None, None
+    if storyboard_scenes:
+        scenes = storyboard_scenes
+        pakai_ai = pakai_ai_storyboard
+    else:
+        scenes, pakai_ai = buat_storyboard_motion_ai(
+            teks_markdown=teks_markdown,
+            judul_topik=judul_topik,
+            gaya=gaya,
+            api_key=api_key,
+            provider_name=provider_name,
+            model_name=model_name,
+        )
 
-    # Gunakan voice over yang sudah dibuat fitur suara jika tersedia; jika belum, buat otomatis
+    if not scenes:
+        return None, "Ringkasan kosong sehingga video motion grafis tidak dapat dibuat.", "", None, None, None, [], False
+
+    # Gunakan voice over yang sudah ada jika sesuai; jika belum, buat per-scene agar pas milidetik
     audio_bytes = voiceover_bytes_ada
     info_suara = voiceover_info_ada or label_suara
+    durasi_scene = durasi_scene_ada
     if not audio_bytes:
-        audio_bytes, err_audio, info_suara = buat_audio_ringkasan(naskah_vo, label_suara)
+        audio_bytes, durasi_scene, err_audio, info_suara = buat_audio_per_scene_dan_gabung(scenes, label_suara)
         if err_audio or not audio_bytes:
-            return None, err_audio or "Gagal membuat narasi voice over.", "", None, None
+            return None, err_audio or "Gagal membuat narasi voice over.", "", None, None, None, scenes, pakai_ai
 
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1603,31 +2154,43 @@ def buat_video_ringkasan(
             mp4_path = tmp_path / "studybuddy_motion.mp4"
             mp3_path.write_bytes(audio_bytes)
 
-            total_durasi = _ukur_durasi_audio_detik(ffmpeg_exe, mp3_path)
-            fps = 15
+            fps = 30
+            total_durasi = _ukur_durasi_audio_detik(ffmpeg_exe, mp3_path, perkiraan_default=22.0)
             total_frames = max(fps * 4, int(round(total_durasi * fps)))
 
-            # Distribusikan jatah frame tiap scene secara proporsional terhadap panjang narasinya
-            bobot = [max(12, len(s["narasi"])) for s in scenes]
-            total_bobot = sum(bobot)
+            # Hitung batas frame tepat per-scene (prioritaskan durasi aktual tiap segmen suara)
             batas_frame: list[tuple[int, int]] = []
+            if durasi_scene and len(durasi_scene) == len(scenes) and sum(durasi_scene) > 0.5:
+                bobot = [max(1.2, float(d)) for d in durasi_scene]
+            else:
+                bobot = [max(15, len(s.get("narasi", ""))) for s in scenes]
+
+            total_bobot = sum(bobot)
             kursor_f = 0
             for idx_s, b in enumerate(bobot):
                 if idx_s == len(bobot) - 1:
                     akhir_f = total_frames
                 else:
-                    akhir_f = min(total_frames, kursor_f + max(fps * 2, int(round(total_frames * (b / total_bobot)))))
+                    jatah = max(fps * 2, int(round(total_frames * (b / total_bobot))))
+                    sisa_scene = len(bobot) - idx_s - 1
+                    maks_boleh = max(kursor_f + 1, total_frames - sisa_scene * fps)
+                    akhir_f = min(maks_boleh, kursor_f + jatah)
                 batas_frame.append((kursor_f, max(kursor_f + 1, akhir_f)))
                 kursor_f = akhir_f
 
-            # Siapkan aset statis sekali saja agar render cepat
-            latar_dasar = _buat_latar_krem_dotgrid(1280, 720)
-            sprites_pixel = [_buat_sprite_pixel_art(p) for p in (0, 1, 2)]
+            # Siapkan seluruh aset statis sekali saja agar 30 FPS ringan
+            latar_dasar = _buat_latar_krem_dotgrid(960, 540)
+            sprites_pixel = {
+                (p, m, k): _buat_sprite_pixel_art(p, mulut_terbuka=m, berkedip=k, skala=9)
+                for p in (0, 1, 2, 3)
+                for m in (False, True)
+                for k in (False, True)
+            }
             logo_mini = None
             if LOGO_PATH.exists():
                 try:
                     l_img = Image.open(LOGO_PATH).convert("RGBA")
-                    target_w = 175
+                    target_w = 132
                     rasio = target_w / float(l_img.width)
                     logo_mini = l_img.resize(
                         (target_w, max(1, int(l_img.height * rasio))),
@@ -1646,7 +2209,7 @@ def buat_video_ringkasan(
                 "-pix_fmt",
                 "rgb24",
                 "-s",
-                "1280x720",
+                "960x540",
                 "-r",
                 str(fps),
                 "-i",
@@ -1655,8 +2218,14 @@ def buat_video_ringkasan(
                 str(mp3_path),
                 "-c:v",
                 "libx264",
+                "-profile:v",
+                "main",
+                "-level",
+                "3.1",
                 "-preset",
-                "ultrafast",
+                "veryfast",
+                "-crf",
+                "26",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -1680,9 +2249,9 @@ def buat_video_ringkasan(
                 stderr=subprocess.DEVNULL,
             )
 
+            trans_frames = 9  # 0.30 detik cross-fade halus antar scene
             try:
                 for f_idx in range(total_frames):
-                    # Cari scene aktif untuk frame ini
                     indeks_s = len(scenes) - 1
                     awal_s, akhir_s = batas_frame[-1]
                     for i_b, (a, z) in enumerate(batas_frame):
@@ -1706,28 +2275,74 @@ def buat_video_ringkasan(
                         progres_total=progres_total,
                         waktu_detik=waktu_detik,
                     )
+
+                    # Cross-fade halus di awal scene berikutnya
+                    f_lokal = f_idx - awal_s
+                    if indeks_s > 0 and f_lokal < trans_frames:
+                        frame_lalu = _render_frame_motion(
+                            latar_dasar=latar_dasar,
+                            logo_mini=logo_mini,
+                            sprites_pixel=sprites_pixel,
+                            scene=scenes[indeks_s - 1],
+                            indeks_scene=indeks_s - 1,
+                            total_scene=len(scenes),
+                            progres_scene=1.0,
+                            progres_total=progres_total,
+                            waktu_detik=waktu_detik,
+                        )
+                        alpha = _ease_out_cubic(f_lokal / float(trans_frames))
+                        frame_img = Image.blend(frame_lalu, frame_img, alpha)
+
                     if proc.stdin:
                         proc.stdin.write(frame_img.tobytes())
 
                 if proc.stdin:
                     proc.stdin.close()
-                _, _ = proc.communicate(timeout=90)
+                _, _ = proc.communicate(timeout=120)
             except Exception:
                 proc.kill()
                 proc.communicate()
                 raise
 
             if proc.returncode != 0 or not mp4_path.exists():
-                return None, "Gagal merender video motion grafis. Silakan coba lagi.", "", audio_bytes, info_suara
+                return (
+                    None,
+                    "Gagal merender video motion grafis. Silakan coba lagi.",
+                    "",
+                    audio_bytes,
+                    info_suara,
+                    durasi_scene,
+                    scenes,
+                    pakai_ai,
+                )
 
             mp4_bytes = mp4_path.read_bytes()
-            info_video = f"Motion Grafis HD 720p · {len(scenes)} scene · {info_suara}"
-            return mp4_bytes, None, info_video, audio_bytes, info_suara
+            label_script = "Naskah AI" if pakai_ai else "Naskah Otomatis"
+            info_video = f"Motion Grafis 540p · 30 FPS · {len(scenes)} scene · {label_script} · {info_suara}"
+            return mp4_bytes, None, info_video, audio_bytes, info_suara, durasi_scene, scenes, pakai_ai
 
     except subprocess.TimeoutExpired:
-        return None, "Waktu pembuatan video motion grafis habis. Coba ringkasan gaya Ringkas.", "", audio_bytes, info_suara
+        return (
+            None,
+            "Waktu pembuatan video motion grafis habis. Coba ringkasan gaya Ringkas.",
+            "",
+            audio_bytes,
+            info_suara,
+            durasi_scene,
+            scenes,
+            pakai_ai,
+        )
     except Exception:
-        return None, "Terjadi kendala saat membuat video motion grafis. Silakan coba lagi.", "", audio_bytes, info_suara
+        return (
+            None,
+            "Terjadi kendala saat membuat video motion grafis. Silakan coba lagi.",
+            "",
+            audio_bytes,
+            info_suara,
+            durasi_scene,
+            scenes,
+            pakai_ai,
+        )
 
 
 def ambil_teks_dari_url(url: str) -> dict:
@@ -2897,6 +3512,9 @@ MATERI BELAJAR:
                 st.session_state["ringkasan_waktu"] = datetime.now().strftime("%d-%m-%Y %H:%M")
                 st.session_state["ringkasan_audio_bytes"] = None
                 st.session_state["ringkasan_audio_info"] = None
+                st.session_state["ringkasan_audio_suara"] = None
+                st.session_state["ringkasan_audio_durasi_scene"] = None
+                st.session_state["ringkasan_storyboard"] = None
                 st.session_state["ringkasan_video_bytes"] = None
                 st.session_state["ringkasan_video_info"] = None
                 simpan_sesi_aktif_ke_histori()
@@ -2942,16 +3560,34 @@ MATERI BELAJAR:
                         suara_aktif = suara_pilihan or "Gadis (Wanita)"
                         daftar_src = st.session_state.get("daftar_sumber", [])
                         judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
-                        naskah_vo, _ = _susun_narasi_dan_scene_motion(
-                            st.session_state["ringkasan_hasil"], judul_topik, gaya_tersimpan
-                        )
-                        with st.spinner(f"Membuat narasi voice over ({suara_aktif})..."):
-                            audio_bytes, err_audio, info_suara = buat_audio_ringkasan(naskah_vo, suara_aktif)
+                        sb_simpan = st.session_state.get("ringkasan_storyboard")
+                        with st.spinner(f"Menyusun naskah & suara voice over ({suara_aktif})..."):
+                            if sb_simpan and sb_simpan.get("scenes"):
+                                scenes_vo = sb_simpan["scenes"]
+                                pakai_ai_vo = bool(sb_simpan.get("pakai_ai", False))
+                            else:
+                                scenes_vo, pakai_ai_vo = buat_storyboard_motion_ai(
+                                    teks_markdown=st.session_state["ringkasan_hasil"],
+                                    judul_topik=judul_topik,
+                                    gaya=gaya_tersimpan,
+                                    api_key=api_key,
+                                    provider_name=provider_name,
+                                    model_name=model_name,
+                                )
+                                st.session_state["ringkasan_storyboard"] = {
+                                    "scenes": scenes_vo,
+                                    "pakai_ai": pakai_ai_vo,
+                                }
+                            audio_bytes, durasi_scene, err_audio, info_suara = buat_audio_per_scene_dan_gabung(
+                                scenes_vo, suara_aktif
+                            )
                         if err_audio:
                             st.error(err_audio)
                         else:
                             st.session_state["ringkasan_audio_bytes"] = audio_bytes
                             st.session_state["ringkasan_audio_info"] = info_suara
+                            st.session_state["ringkasan_audio_suara"] = suara_aktif
+                            st.session_state["ringkasan_audio_durasi_scene"] = durasi_scene
                     if st.button(
                         "Buat video",
                         icon=":material/movie:",
@@ -2961,31 +3597,58 @@ MATERI BELAJAR:
                         suara_aktif = suara_pilihan or "Gadis (Wanita)"
                         daftar_src = st.session_state.get("daftar_sumber", [])
                         judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
-                        vo_tersedia = st.session_state.get("ringkasan_audio_bytes")
-                        vo_info_tersedia = st.session_state.get("ringkasan_audio_info")
+                        sb_simpan = st.session_state.get("ringkasan_storyboard") or {}
+                        suara_sama = st.session_state.get("ringkasan_audio_suara") == suara_aktif
+                        vo_tersedia = st.session_state.get("ringkasan_audio_bytes") if suara_sama else None
+                        vo_info_tersedia = st.session_state.get("ringkasan_audio_info") if suara_sama else None
+                        durasi_scene_tersedia = (
+                            st.session_state.get("ringkasan_audio_durasi_scene") if suara_sama else None
+                        )
                         pesan_proses = (
-                            "Merender video motion grafis dari voice over yang sudah dibuat..."
+                            "Merender video motion grafis 30 FPS dari voice over yang sudah dibuat..."
                             if vo_tersedia
-                            else f"Membuat voice over & video motion grafis ({suara_aktif})..."
+                            else f"Menyusun naskah AI, voice over, & video 30 FPS ({suara_aktif})..."
                         )
                         with st.spinner(pesan_proses):
-                            mp4_bytes, err_video, info_video, vo_baru, info_vo_baru = buat_video_ringkasan(
+                            (
+                                mp4_bytes,
+                                err_video,
+                                info_video,
+                                vo_baru,
+                                info_vo_baru,
+                                durasi_baru,
+                                scenes_dipakai,
+                                pakai_ai_baru,
+                            ) = buat_video_ringkasan(
                                 st.session_state["ringkasan_hasil"],
                                 judul_topik=judul_topik,
                                 gaya=gaya_tersimpan,
                                 label_suara=suara_aktif,
                                 voiceover_bytes_ada=vo_tersedia,
                                 voiceover_info_ada=vo_info_tersedia,
+                                durasi_scene_ada=durasi_scene_tersedia,
+                                storyboard_scenes=sb_simpan.get("scenes"),
+                                pakai_ai_storyboard=bool(sb_simpan.get("pakai_ai", False)),
+                                api_key=api_key,
+                                provider_name=provider_name,
+                                model_name=model_name,
                             )
                         if err_video:
                             st.error(err_video)
                         else:
                             st.session_state["ringkasan_video_bytes"] = mp4_bytes
                             st.session_state["ringkasan_video_info"] = info_video
+                            if scenes_dipakai:
+                                st.session_state["ringkasan_storyboard"] = {
+                                    "scenes": scenes_dipakai,
+                                    "pakai_ai": pakai_ai_baru,
+                                }
                             if not vo_tersedia and vo_baru:
                                 st.session_state["ringkasan_audio_bytes"] = vo_baru
                                 st.session_state["ringkasan_audio_info"] = info_vo_baru
-                            st.toast("Video motion grafis siap ditonton!", icon=":material/movie:")
+                                st.session_state["ringkasan_audio_suara"] = suara_aktif
+                                st.session_state["ringkasan_audio_durasi_scene"] = durasi_baru
+                            st.toast("Video motion grafis 30 FPS siap ditonton!", icon=":material/movie:")
                     st.download_button(
                         label="Unduh (.md)",
                         data=konten_unduh.encode("utf-8"),
@@ -3020,7 +3683,7 @@ MATERI BELAJAR:
                     horizontal_alignment="distribute",
                     vertical_alignment="center",
                 ):
-                    st.caption(st.session_state.get("ringkasan_video_info") or "Video ringkasan HD")
+                    st.caption(st.session_state.get("ringkasan_video_info") or "Video motion grafis 30 FPS")
                     st.download_button(
                         label="Unduh video (.mp4)",
                         data=st.session_state["ringkasan_video_bytes"],
