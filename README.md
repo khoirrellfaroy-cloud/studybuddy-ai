@@ -22,8 +22,9 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 4. **💡 Penjelas Konsep Sulit**
    - Penjelasan istilah/topik dengan 3 gaya: **Analogi Pemula**, **Langkah demi Langkah**, dan **Contoh Nyata**.
    - Opsi menjadikan materi unggahan sebagai konteks utama dan riwayat tanya-jawab selama sesi berjalan (`st.session_state`).
-5. **🗂️ Sidebar Histori Auto-Hover & Modal Pengaturan**
-   - Panel kiri terlipat rapi dan terbuka otomatis saat kursor mendekat, menampilkan tombol **Percakapan baru** serta daftar riwayat sesi belajar (bisa dibuka ulang tanpa request AI ulang).
+5. **🗂️ Sidebar Histori Auto-Hover & Cache Anti-Render Ulang**
+   - Panel kiri terlipat rapi dan terbuka otomatis saat kursor mendekat, menampilkan tombol **Percakapan baru** serta daftar riwayat sesi belajar.
+   - Seluruh sumber, ringkasan, audio `.mp3`, video `.mp4`, storyboard, kuis + jawaban/skor, serta tanya-jawab konsep tersimpan otomatis di *workspace cache* terisolasi per browser dan dipulihkan seketika saat berpindah histori maupun saat halaman dimuat ulang (F5), sehingga tidak perlu *generate* atau *render* ulang.
    - Pengaturan penyedia AI, model, dan API key berada di tombol **Penyedia & Model** pada bagian bawah sidebar.
 
 ### Batasan Lingkup

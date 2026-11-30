@@ -8,6 +8,7 @@ import base64
 from copy import deepcopy
 from datetime import datetime
 from functools import lru_cache
+import hashlib
 from html.parser import HTMLParser
 import io
 import ipaddress
@@ -16,10 +17,12 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
 import textwrap
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -143,6 +146,10 @@ PILIHAN_SUARA_AUDIO = {
     "Gadis (Wanita)": "id-ID-GadisNeural",
     "Ardi (Pria)": "id-ID-ArdiNeural",
 }
+# Folder penyimpanan workspace sementara terisolasi per browser (tahan refresh, tanpa DB permanen)
+WORKSPACE_CACHE_ROOT = Path(tempfile.gettempdir()) / "studybuddy_workspaces"
+WORKSPACE_TTL_DETIK = 48 * 3600
+_SUDAH_BERSIHKAN_CACHE_LAMA = False
 
 
 # ==============================================================================
@@ -207,14 +214,398 @@ def ambil_konfigurasi_ai_aktif() -> tuple[str, str, str]:
 
 
 # ==============================================================================
+# PENYIMPANAN WORKSPACE TERISOLASI & CACHE ANTI-RENDER ULANG (TANPA DATABASE)
+# ==============================================================================
+def _hash_teks(teks: str) -> str:
+    """Menghasilkan sidik jari ringkas 16 karakter untuk kunci cache materi, ringkasan, & media."""
+    return hashlib.sha256((teks or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _bersihkan_workspace_kedaluwarsa() -> None:
+    """Menghapus folder workspace sementara di disk yang sudah tidak aktif > 48 jam."""
+    global _SUDAH_BERSIHKAN_CACHE_LAMA
+    if _SUDAH_BERSIHKAN_CACHE_LAMA:
+        return
+    _SUDAH_BERSIHKAN_CACHE_LAMA = True
+    try:
+        if not WORKSPACE_CACHE_ROOT.exists():
+            return
+        batas = time.time() - WORKSPACE_TTL_DETIK
+        for sub in WORKSPACE_CACHE_ROOT.iterdir():
+            if not sub.is_dir():
+                continue
+            try:
+                penanda = sub / "workspace.json"
+                waktu_ubah = penanda.stat().st_mtime if penanda.exists() else sub.stat().st_mtime
+                if waktu_ubah < batas:
+                    shutil.rmtree(sub, ignore_errors=True)
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _dapatkan_atau_buat_workspace_id() -> str:
+    """
+    Mengambil ID workspace unik per browser dari st.session_state atau parameter URL (?sid=...).
+    Menjaga sesi, file audio/video, kuis, dan histori tetap pulih walau halaman di-refresh (F5).
+    """
+    sid_sesi = str(st.session_state.get("workspace_sid") or "").strip()
+    if re.fullmatch(r"sb_[a-f0-9]{12}", sid_sesi):
+        return sid_sesi
+
+    sid_url = ""
+    try:
+        kandidat = st.query_params.get("sid", "")
+        if isinstance(kandidat, list):
+            kandidat = kandidat[0] if kandidat else ""
+        sid_url = str(kandidat or "").strip()
+    except Exception:
+        sid_url = ""
+
+    if re.fullmatch(r"sb_[a-f0-9]{12}", sid_url):
+        st.session_state["workspace_sid"] = sid_url
+        return sid_url
+
+    sid_baru = f"sb_{secrets.token_hex(6)}"
+    st.session_state["workspace_sid"] = sid_baru
+    try:
+        st.query_params["sid"] = sid_baru
+    except Exception:
+        pass
+    return sid_baru
+
+
+def _folder_workspace() -> Path:
+    """Mengembalikan folder workspace aktif sekaligus memastikan subfolder media/ tersedia."""
+    folder = WORKSPACE_CACHE_ROOT / _dapatkan_atau_buat_workspace_id()
+    (folder / "media").mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _simpan_media_workspace(
+    data_bytes: bytes, awalan: str, kunci_hash: str, ekstensi: str
+) -> str | None:
+    """Menyimpan file audio (.mp3) atau video (.mp4) secara atomik di workspace agar tidak hilang."""
+    if not data_bytes:
+        return None
+    try:
+        media_dir = _folder_workspace() / "media"
+        nama_file = f"{awalan}_{kunci_hash}.{ekstensi.lstrip('.')}"
+        tujuan = media_dir / nama_file
+        tmp_tujuan = media_dir / f"{nama_file}.tmp"
+        tmp_tujuan.write_bytes(data_bytes)
+        os.replace(tmp_tujuan, tujuan)
+        return nama_file
+    except Exception:
+        return None
+
+
+def _baca_media_workspace(nama_file: str | None) -> bytes | None:
+    """Membaca file media tersimpan dari subfolder media/ workspace dengan validasi nama file aman."""
+    if not nama_file:
+        return None
+    nama_bersih = str(nama_file).strip()
+    if not nama_bersih or Path(nama_bersih).name != nama_bersih or ".." in nama_bersih:
+        return None
+    try:
+        jalur = _folder_workspace() / "media" / nama_bersih
+        if jalur.is_file():
+            return jalur.read_bytes()
+    except Exception:
+        pass
+    return None
+
+
+def _normalisasi_jawaban_kuis(raw: dict | None) -> dict[int, str | None]:
+    """Mengubah kunci dict jawaban kuis hasil JSON ('0', '1') kembali menjadi int (0, 1)."""
+    if not isinstance(raw, dict):
+        return {}
+    hasil: dict[int, str | None] = {}
+    for k, v in raw.items():
+        try:
+            hasil[int(k)] = v
+        except (TypeError, ValueError):
+            continue
+    return hasil
+
+
+def _hapus_media_yatim() -> None:
+    """Menghapus file media yang tidak lagi dirujuk oleh sesi aktif maupun seluruh daftar histori."""
+    try:
+        media_dir = _folder_workspace() / "media"
+        if not media_dir.exists():
+            return
+
+        terpakai: set[str] = set()
+        kumpulan_sesi = list(st.session_state.get("daftar_sesi", []))
+        for f_aktif in (
+            st.session_state.get("ringkasan_audio_file"),
+            st.session_state.get("ringkasan_video_file"),
+        ):
+            if f_aktif:
+                terpakai.add(str(f_aktif))
+        for cache_key in ("audio_cache", "video_cache"):
+            for entri in (st.session_state.get(cache_key) or {}).values():
+                if isinstance(entri, dict) and entri.get("file"):
+                    terpakai.add(str(entri["file"]))
+
+        for s in kumpulan_sesi:
+            if not isinstance(s, dict):
+                continue
+            for f_sesi in (s.get("ringkasan_audio_file"), s.get("ringkasan_video_file")):
+                if f_sesi:
+                    terpakai.add(str(f_sesi))
+            for cache_key in ("audio_cache", "video_cache"):
+                for entri in (s.get(cache_key) or {}).values():
+                    if isinstance(entri, dict) and entri.get("file"):
+                        terpakai.add(str(entri["file"]))
+
+        for berkas in media_dir.iterdir():
+            if berkas.is_file() and berkas.name not in terpakai:
+                try:
+                    berkas.unlink(missing_ok=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+# ==============================================================================
 # MANAJEMEN SESSION STATE, MULTI-SUMBER, & HISTORI PERCAKAPAN
 # ==============================================================================
+def _sesi_aktif_punya_isi() -> bool:
+    """Mengecek apakah sesi yang sedang dibuka memiliki sumber, ringkasan, kuis, atau tanya-jawab."""
+    return bool(
+        st.session_state.get("daftar_sumber")
+        or st.session_state.get("ringkasan_hasil")
+        or st.session_state.get("kuis_data")
+        or st.session_state.get("riwayat_konsep")
+    )
+
+
+def _bangun_snapshot_sesi_aktif() -> dict:
+    """Menyusun snapshot lengkap sesi aktif (ringan & aman JSON tanpa bytes mentah maupun API key)."""
+    sesi_id = st.session_state.get("sesi_aktif_id", "sesi_1")
+    daftar_sumber = st.session_state.get("daftar_sumber", [])
+    riwayat_konsep = st.session_state.get("riwayat_konsep", [])
+
+    nomor_urutan = len(st.session_state.get("daftar_sesi", [])) + 1
+    judul = _buat_judul_sesi(daftar_sumber, riwayat_konsep, f"Sesi belajar #{nomor_urutan}")
+
+    return {
+        "id": sesi_id,
+        "judul": judul,
+        "diperbarui": datetime.now().strftime("%H:%M"),
+        "daftar_sumber": deepcopy(daftar_sumber),
+        "ringkasan_hasil": st.session_state.get("ringkasan_hasil"),
+        "ringkasan_gaya": st.session_state.get("ringkasan_gaya"),
+        "ringkasan_waktu": st.session_state.get("ringkasan_waktu"),
+        "ringkasan_materi_hash": st.session_state.get("ringkasan_materi_hash"),
+        "ringkasan_cache": deepcopy(st.session_state.get("ringkasan_cache", {})),
+        "ringkasan_storyboard": deepcopy(st.session_state.get("ringkasan_storyboard")),
+        "storyboard_cache": deepcopy(st.session_state.get("storyboard_cache", {})),
+        "ringkasan_audio_file": st.session_state.get("ringkasan_audio_file"),
+        "ringkasan_audio_info": st.session_state.get("ringkasan_audio_info"),
+        "ringkasan_audio_suara": st.session_state.get("ringkasan_audio_suara"),
+        "ringkasan_audio_durasi_scene": deepcopy(
+            st.session_state.get("ringkasan_audio_durasi_scene")
+        ),
+        "audio_cache": deepcopy(st.session_state.get("audio_cache", {})),
+        "ringkasan_video_file": st.session_state.get("ringkasan_video_file"),
+        "ringkasan_video_info": st.session_state.get("ringkasan_video_info"),
+        "ringkasan_video_suara": st.session_state.get("ringkasan_video_suara"),
+        "video_cache": deepcopy(st.session_state.get("video_cache", {})),
+        "kuis_data": deepcopy(st.session_state.get("kuis_data")),
+        "kuis_raw_fallback": st.session_state.get("kuis_raw_fallback"),
+        "kuis_jawaban_user": deepcopy(st.session_state.get("kuis_jawaban_user", {})),
+        "kuis_sudah_dinilai": bool(st.session_state.get("kuis_sudah_dinilai", False)),
+        "kuis_pengaturan": deepcopy(st.session_state.get("kuis_pengaturan", {})),
+        "kuis_cache": deepcopy(st.session_state.get("kuis_cache", {})),
+        "riwayat_konsep": deepcopy(riwayat_konsep),
+    }
+
+
+def _terapkan_snapshot_ke_state(target: dict) -> None:
+    """Memulihkan snapshot sesi ke st.session_state lengkap beserta file audio/video tersimpan."""
+    for s in st.session_state.get("daftar_sumber", []):
+        st.session_state.pop(f"chk_sumber_{s.get('id')}", None)
+
+    st.session_state["sesi_aktif_id"] = target.get("id") or "sesi_1"
+    sumber_pulih = deepcopy(target.get("daftar_sumber", []))
+    st.session_state["daftar_sumber"] = sumber_pulih
+    for s in sumber_pulih:
+        st.session_state[f"chk_sumber_{s['id']}"] = bool(s.get("aktif", True))
+
+    st.session_state["dialog_uploader_versi"] = st.session_state.get("dialog_uploader_versi", 0) + 1
+    st.session_state["ringkasan_hasil"] = target.get("ringkasan_hasil")
+    st.session_state["ringkasan_gaya"] = target.get("ringkasan_gaya")
+    st.session_state["ringkasan_waktu"] = target.get("ringkasan_waktu")
+    st.session_state["ringkasan_materi_hash"] = target.get("ringkasan_materi_hash")
+    st.session_state["ringkasan_cache"] = deepcopy(target.get("ringkasan_cache", {}))
+    st.session_state["ringkasan_storyboard"] = deepcopy(target.get("ringkasan_storyboard"))
+    st.session_state["storyboard_cache"] = deepcopy(target.get("storyboard_cache", {}))
+
+    audio_file = target.get("ringkasan_audio_file")
+    audio_bytes = _baca_media_workspace(audio_file)
+    st.session_state["ringkasan_audio_file"] = audio_file if audio_bytes else None
+    st.session_state["ringkasan_audio_bytes"] = audio_bytes
+    st.session_state["ringkasan_audio_info"] = target.get("ringkasan_audio_info") if audio_bytes else None
+    st.session_state["ringkasan_audio_suara"] = target.get("ringkasan_audio_suara") if audio_bytes else None
+    st.session_state["ringkasan_audio_durasi_scene"] = (
+        deepcopy(target.get("ringkasan_audio_durasi_scene")) if audio_bytes else None
+    )
+    st.session_state["audio_cache"] = deepcopy(target.get("audio_cache", {}))
+
+    video_file = target.get("ringkasan_video_file")
+    video_bytes = _baca_media_workspace(video_file)
+    st.session_state["ringkasan_video_file"] = video_file if video_bytes else None
+    st.session_state["ringkasan_video_bytes"] = video_bytes
+    st.session_state["ringkasan_video_info"] = target.get("ringkasan_video_info") if video_bytes else None
+    st.session_state["ringkasan_video_suara"] = target.get("ringkasan_video_suara") if video_bytes else None
+    st.session_state["video_cache"] = deepcopy(target.get("video_cache", {}))
+
+    st.session_state["kuis_data"] = deepcopy(target.get("kuis_data"))
+    st.session_state["kuis_raw_fallback"] = target.get("kuis_raw_fallback")
+    st.session_state["kuis_jawaban_user"] = _normalisasi_jawaban_kuis(target.get("kuis_jawaban_user"))
+    st.session_state["kuis_sudah_dinilai"] = bool(target.get("kuis_sudah_dinilai", False))
+    st.session_state["kuis_pengaturan"] = deepcopy(target.get("kuis_pengaturan", {}))
+
+    kuis_cache_pulih = deepcopy(target.get("kuis_cache", {}))
+    for entri in kuis_cache_pulih.values():
+        if isinstance(entri, dict):
+            entri["jawaban_user"] = _normalisasi_jawaban_kuis(entri.get("jawaban_user"))
+    st.session_state["kuis_cache"] = kuis_cache_pulih
+    st.session_state["kuis_id"] = st.session_state.get("kuis_id", 0) + 1
+
+    st.session_state["riwayat_konsep"] = deepcopy(target.get("riwayat_konsep", []))
+
+    suara_pulih = target.get("ringkasan_audio_suara") or target.get("ringkasan_video_suara")
+    if suara_pulih in PILIHAN_SUARA_AUDIO:
+        st.session_state["pilihan_suara_ctrl"] = suara_pulih
+
+
+def _simpan_workspace_ke_disk() -> None:
+    """Menyimpan daftar histori & status sesi aktif ke workspace.json tanpa menyertakan API key."""
+    try:
+        folder = _folder_workspace()
+        data_simpan = {
+            "sesi_aktif_id": st.session_state.get("sesi_aktif_id", "sesi_1"),
+            "sesi_counter": int(st.session_state.get("sesi_counter", 1)),
+            "sumber_counter": int(st.session_state.get("sumber_counter", 0)),
+            "kuis_id": int(st.session_state.get("kuis_id", 0)),
+            "daftar_sesi": deepcopy(st.session_state.get("daftar_sesi", [])),
+            "sesi_aktif": _bangun_snapshot_sesi_aktif() if _sesi_aktif_punya_isi() else None,
+        }
+        jalur_json = folder / "workspace.json"
+        jalur_tmp = folder / "workspace.json.tmp"
+        jalur_tmp.write_text(json.dumps(data_simpan, ensure_ascii=False), encoding="utf-8")
+        os.replace(jalur_tmp, jalur_json)
+    except Exception:
+        pass
+
+
+def _muat_workspace_dari_disk() -> bool:
+    """Memulihkan seluruh histori dan sesi terakhir dari workspace.json jika ada (tahan F5/refresh)."""
+    try:
+        jalur_json = _folder_workspace() / "workspace.json"
+        if not jalur_json.is_file():
+            return False
+        data = json.loads(jalur_json.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return False
+
+        daftar_sesi = data.get("daftar_sesi")
+        if isinstance(daftar_sesi, list):
+            st.session_state["daftar_sesi"] = daftar_sesi
+        st.session_state["sesi_counter"] = int(
+            data.get("sesi_counter", max(1, len(st.session_state["daftar_sesi"])))
+        )
+        st.session_state["sumber_counter"] = int(data.get("sumber_counter", 0))
+        st.session_state["kuis_id"] = int(data.get("kuis_id", 0))
+
+        sesi_aktif = data.get("sesi_aktif")
+        if isinstance(sesi_aktif, dict) and sesi_aktif:
+            _terapkan_snapshot_ke_state(sesi_aktif)
+        elif data.get("sesi_aktif_id"):
+            st.session_state["sesi_aktif_id"] = str(data["sesi_aktif_id"])
+        return True
+    except Exception:
+        return False
+
+
+def _sinkronkan_media_untuk_ringkasan_aktif(suara_pilihan: str | None = None) -> None:
+    """
+    Memastikan player audio, video, dan storyboard selalu selaras dengan teks ringkasan aktif
+    dan pilihan suara saat ini — memuat ulang otomatis dari cache bila sudah pernah dibuat.
+    """
+    teks_ringkasan = st.session_state.get("ringkasan_hasil") or ""
+    if not teks_ringkasan:
+        return
+
+    r_hash = _hash_teks(teks_ringkasan)
+    sb_cache = st.session_state.get("storyboard_cache", {})
+    if r_hash in sb_cache:
+        st.session_state["ringkasan_storyboard"] = deepcopy(sb_cache[r_hash])
+
+    suara_target = (
+        suara_pilihan
+        or st.session_state.get("ringkasan_audio_suara")
+        or st.session_state.get("ringkasan_video_suara")
+        or "Gadis (Wanita)"
+    )
+
+    audio_cache = st.session_state.get("audio_cache", {})
+    kunci_a = f"{r_hash}:{suara_target}"
+    entri_a = audio_cache.get(kunci_a)
+    if isinstance(entri_a, dict) and entri_a.get("file"):
+        bytes_a = _baca_media_workspace(entri_a["file"])
+        if bytes_a:
+            st.session_state["ringkasan_audio_file"] = entri_a["file"]
+            st.session_state["ringkasan_audio_bytes"] = bytes_a
+            st.session_state["ringkasan_audio_info"] = entri_a.get("info")
+            st.session_state["ringkasan_audio_suara"] = entri_a.get("suara")
+            st.session_state["ringkasan_audio_durasi_scene"] = deepcopy(entri_a.get("durasi_scene"))
+    elif st.session_state.get("ringkasan_audio_file") and (
+        st.session_state.get("ringkasan_audio_file")
+        not in {e.get("file") for k, e in audio_cache.items() if k.startswith(f"{r_hash}:") and isinstance(e, dict)}
+    ):
+        st.session_state["ringkasan_audio_bytes"] = None
+        st.session_state["ringkasan_audio_file"] = None
+        st.session_state["ringkasan_audio_info"] = None
+        st.session_state["ringkasan_audio_suara"] = None
+        st.session_state["ringkasan_audio_durasi_scene"] = None
+
+    video_cache = st.session_state.get("video_cache", {})
+    kunci_v = f"{r_hash}:{suara_target}"
+    entri_v = video_cache.get(kunci_v)
+    if isinstance(entri_v, dict) and entri_v.get("file"):
+        bytes_v = _baca_media_workspace(entri_v["file"])
+        if bytes_v:
+            st.session_state["ringkasan_video_file"] = entri_v["file"]
+            st.session_state["ringkasan_video_bytes"] = bytes_v
+            st.session_state["ringkasan_video_info"] = entri_v.get("info")
+            st.session_state["ringkasan_video_suara"] = entri_v.get("suara")
+    elif st.session_state.get("ringkasan_video_file") and (
+        st.session_state.get("ringkasan_video_file")
+        not in {e.get("file") for k, e in video_cache.items() if k.startswith(f"{r_hash}:") and isinstance(e, dict)}
+    ):
+        st.session_state["ringkasan_video_bytes"] = None
+        st.session_state["ringkasan_video_file"] = None
+        st.session_state["ringkasan_video_info"] = None
+        st.session_state["ringkasan_video_suara"] = None
+
+
 def inisialisasi_session_state() -> None:
-    """Menyiapkan nilai awal multi-sumber dan multi-sesi histori di st.session_state."""
+    """Menyiapkan nilai awal multi-sumber, cache fitur, dan pemulihan workspace di st.session_state."""
+    _bersihkan_workspace_kedaluwarsa()
     provider_awal = tentukan_provider_awal()
     model_awal = KONFIGURASI_PROVIDER[provider_awal]["default_model"]
 
     nilai_awal = {
+        # Identitas workspace terisolasi per browser
+        "workspace_sid": None,
+        "_workspace_sudah_dimuat": False,
         # Konfigurasi AI (diatur melalui tombol Penyedia & Model)
         "provider_aktif": provider_awal,
         "model_aktif": model_awal,
@@ -227,24 +618,33 @@ def inisialisasi_session_state() -> None:
         "daftar_sumber": [],
         "sumber_counter": 0,
         "dialog_uploader_versi": 0,
-        # Tab 1: Ringkasan catatan
+        # Tab 1: Ringkasan catatan, audio, & video (+ cache anti-render ulang)
         "ringkasan_hasil": None,
         "ringkasan_gaya": None,
         "ringkasan_waktu": None,
+        "ringkasan_materi_hash": None,
+        "ringkasan_cache": {},
         "ringkasan_audio_bytes": None,
+        "ringkasan_audio_file": None,
         "ringkasan_audio_info": None,
         "ringkasan_audio_suara": None,
         "ringkasan_audio_durasi_scene": None,
+        "audio_cache": {},
         "ringkasan_storyboard": None,
+        "storyboard_cache": {},
         "ringkasan_video_bytes": None,
+        "ringkasan_video_file": None,
         "ringkasan_video_info": None,
-        # Tab 2: Kuis latihan interaktif
+        "ringkasan_video_suara": None,
+        "video_cache": {},
+        # Tab 2: Kuis latihan interaktif (+ cache & jawaban tersimpan)
         "kuis_data": None,
         "kuis_raw_fallback": None,
         "kuis_jawaban_user": {},
         "kuis_sudah_dinilai": False,
         "kuis_id": 0,
         "kuis_pengaturan": {},
+        "kuis_cache": {},
         # Tab 3: Penjelas konsep sulit
         "riwayat_konsep": [],
         # Cache ekstraksi PDF agar tidak membaca ulang file yang sama di setiap rerun
@@ -254,6 +654,11 @@ def inisialisasi_session_state() -> None:
     for kunci, nilai in nilai_awal.items():
         if kunci not in st.session_state:
             st.session_state[kunci] = nilai
+
+    _dapatkan_atau_buat_workspace_id()
+    if not st.session_state.get("_workspace_sudah_dimuat"):
+        _muat_workspace_dari_disk()
+        st.session_state["_workspace_sudah_dimuat"] = True
 
 
 def tambah_sumber_ke_sesi(judul: str, tipe: str, teks: str, meta: str) -> bool:
@@ -313,33 +718,16 @@ def _buat_judul_sesi(
 
 def simpan_sesi_aktif_ke_histori() -> None:
     """
-    Menyimpan atau memperbarui sesi belajar aktif (termasuk seluruh sumber) ke daftar histori sidebar.
-    Dipanggil otomatis setiap kali ada hasil AI baru atau kuis selesai dinilai.
+    Menyimpan atau memperbarui sesi belajar aktif (seluruh sumber, hasil AI, cache, audio, video)
+    ke daftar histori sidebar sekaligus menyimpannya ke disk workspace agar tahan refresh.
     """
-    sesi_id = st.session_state.get("sesi_aktif_id", "sesi_1")
-    daftar_sumber = st.session_state.get("daftar_sumber", [])
-    riwayat_konsep = st.session_state.get("riwayat_konsep", [])
+    if _sesi_aktif_punya_isi():
+        sesi_id = st.session_state.get("sesi_aktif_id", "sesi_1")
+        snapshot_sesi = _bangun_snapshot_sesi_aktif()
+        daftar_lama = [s for s in st.session_state.get("daftar_sesi", []) if s.get("id") != sesi_id]
+        st.session_state["daftar_sesi"] = [snapshot_sesi] + daftar_lama
 
-    nomor_urutan = len(st.session_state.get("daftar_sesi", [])) + 1
-    judul = _buat_judul_sesi(daftar_sumber, riwayat_konsep, f"Sesi belajar #{nomor_urutan}")
-
-    snapshot_sesi = {
-        "id": sesi_id,
-        "judul": judul,
-        "diperbarui": datetime.now().strftime("%H:%M"),
-        "daftar_sumber": deepcopy(daftar_sumber),
-        "ringkasan_hasil": st.session_state.get("ringkasan_hasil"),
-        "ringkasan_gaya": st.session_state.get("ringkasan_gaya"),
-        "ringkasan_waktu": st.session_state.get("ringkasan_waktu"),
-        "kuis_data": deepcopy(st.session_state.get("kuis_data")),
-        "kuis_jawaban_user": deepcopy(st.session_state.get("kuis_jawaban_user", {})),
-        "kuis_sudah_dinilai": st.session_state.get("kuis_sudah_dinilai", False),
-        "kuis_pengaturan": deepcopy(st.session_state.get("kuis_pengaturan", {})),
-        "riwayat_konsep": deepcopy(riwayat_konsep),
-    }
-
-    daftar_lama = [s for s in st.session_state.get("daftar_sesi", []) if s.get("id") != sesi_id]
-    st.session_state["daftar_sesi"] = [snapshot_sesi] + daftar_lama
+    _simpan_workspace_ke_disk()
 
 
 def _bersihkan_area_kerja_aktif() -> None:
@@ -351,31 +739,50 @@ def _bersihkan_area_kerja_aktif() -> None:
     st.session_state["ringkasan_hasil"] = None
     st.session_state["ringkasan_gaya"] = None
     st.session_state["ringkasan_waktu"] = None
+    st.session_state["ringkasan_materi_hash"] = None
+    st.session_state["ringkasan_cache"] = {}
     st.session_state["ringkasan_audio_bytes"] = None
+    st.session_state["ringkasan_audio_file"] = None
     st.session_state["ringkasan_audio_info"] = None
     st.session_state["ringkasan_audio_suara"] = None
     st.session_state["ringkasan_audio_durasi_scene"] = None
+    st.session_state["audio_cache"] = {}
     st.session_state["ringkasan_storyboard"] = None
+    st.session_state["storyboard_cache"] = {}
     st.session_state["ringkasan_video_bytes"] = None
+    st.session_state["ringkasan_video_file"] = None
     st.session_state["ringkasan_video_info"] = None
+    st.session_state["ringkasan_video_suara"] = None
+    st.session_state["video_cache"] = {}
     st.session_state["kuis_data"] = None
     st.session_state["kuis_raw_fallback"] = None
     st.session_state["kuis_jawaban_user"] = {}
     st.session_state["kuis_sudah_dinilai"] = False
     st.session_state["kuis_id"] = st.session_state.get("kuis_id", 0) + 1
     st.session_state["kuis_pengaturan"] = {}
+    st.session_state["kuis_cache"] = {}
     st.session_state["riwayat_konsep"] = []
 
 
 def mulai_sesi_baru() -> None:
-    """Membuat ID sesi belajar baru dan mengosongkan layar tanpa menghapus riwayat lama."""
+    """Menyimpan sesi sebelumnya lalu membuat ID sesi belajar baru tanpa menghapus riwayat lama."""
+    if _sesi_aktif_punya_isi():
+        simpan_sesi_aktif_ke_histori()
     st.session_state["sesi_counter"] = st.session_state.get("sesi_counter", 1) + 1
     st.session_state["sesi_aktif_id"] = f"sesi_{st.session_state['sesi_counter']}"
     _bersihkan_area_kerja_aktif()
+    _simpan_workspace_ke_disk()
 
 
 def muat_sesi_dari_histori(sesi_id: str) -> None:
-    """Memulihkan daftar sumber, ringkasan, kuis, dan riwayat konsep dari histori tanpa memanggil API."""
+    """
+    Memulihkan seluruh sumber, ringkasan, audio, video, kuis, dan riwayat konsep dari histori
+    tanpa memanggil AI atau merender ulang media.
+    """
+    sesi_sekarang = st.session_state.get("sesi_aktif_id")
+    if sesi_id != sesi_sekarang and _sesi_aktif_punya_isi():
+        simpan_sesi_aktif_ke_histori()
+
     target = next(
         (s for s in st.session_state.get("daftar_sesi", []) if s.get("id") == sesi_id),
         None,
@@ -383,44 +790,21 @@ def muat_sesi_dari_histori(sesi_id: str) -> None:
     if target is None:
         return
 
-    for s in st.session_state.get("daftar_sumber", []):
-        st.session_state.pop(f"chk_sumber_{s.get('id')}", None)
-
-    st.session_state["sesi_aktif_id"] = target["id"]
-    sumber_pulih = deepcopy(target.get("daftar_sumber", []))
-    st.session_state["daftar_sumber"] = sumber_pulih
-    for s in sumber_pulih:
-        st.session_state[f"chk_sumber_{s['id']}"] = bool(s.get("aktif", True))
-
-    st.session_state["dialog_uploader_versi"] = st.session_state.get("dialog_uploader_versi", 0) + 1
-    st.session_state["ringkasan_hasil"] = target.get("ringkasan_hasil")
-    st.session_state["ringkasan_gaya"] = target.get("ringkasan_gaya")
-    st.session_state["ringkasan_waktu"] = target.get("ringkasan_waktu")
-    st.session_state["ringkasan_audio_bytes"] = None
-    st.session_state["ringkasan_audio_info"] = None
-    st.session_state["ringkasan_audio_suara"] = None
-    st.session_state["ringkasan_audio_durasi_scene"] = None
-    st.session_state["ringkasan_storyboard"] = None
-    st.session_state["ringkasan_video_bytes"] = None
-    st.session_state["ringkasan_video_info"] = None
-
-    st.session_state["kuis_data"] = deepcopy(target.get("kuis_data"))
-    st.session_state["kuis_raw_fallback"] = None
-    st.session_state["kuis_jawaban_user"] = deepcopy(target.get("kuis_jawaban_user", {}))
-    st.session_state["kuis_sudah_dinilai"] = target.get("kuis_sudah_dinilai", False)
-    st.session_state["kuis_pengaturan"] = deepcopy(target.get("kuis_pengaturan", {}))
-    st.session_state["kuis_id"] = st.session_state.get("kuis_id", 0) + 1
-
-    st.session_state["riwayat_konsep"] = deepcopy(target.get("riwayat_konsep", []))
+    _terapkan_snapshot_ke_state(target)
+    _simpan_workspace_ke_disk()
 
 
 def hapus_sesi_dari_histori(sesi_id: str) -> None:
-    """Menghapus satu sesi dari daftar histori di sidebar."""
+    """Menghapus satu sesi dari daftar histori di sidebar serta membersihkan file media yatimnya."""
     st.session_state["daftar_sesi"] = [
         s for s in st.session_state.get("daftar_sesi", []) if s.get("id") != sesi_id
     ]
     if st.session_state.get("sesi_aktif_id") == sesi_id:
-        mulai_sesi_baru()
+        st.session_state["sesi_counter"] = st.session_state.get("sesi_counter", 1) + 1
+        st.session_state["sesi_aktif_id"] = f"sesi_{st.session_state['sesi_counter']}"
+        _bersihkan_area_kerja_aktif()
+    _hapus_media_yatim()
+    _simpan_workspace_ke_disk()
 
 
 # ==============================================================================
@@ -3376,12 +3760,15 @@ def render_panel_sumber_kanan() -> None:
                 with st.container(border=True):
                     kolom_cek, kolom_del = st.columns([5.5, 1], vertical_alignment="center", gap="small")
                     with kolom_cek:
+                        aktif_lama = bool(sumber.get("aktif", True))
                         aktif_baru = st.checkbox(
                             sumber["judul"],
-                            value=bool(sumber.get("aktif", True)),
+                            value=aktif_lama,
                             key=f"chk_sumber_{sid}",
                         )
-                        sumber["aktif"] = aktif_baru
+                        if aktif_baru != aktif_lama:
+                            sumber["aktif"] = aktif_baru
+                            simpan_sesi_aktif_ke_histori()
                     with kolom_del:
                         if st.button(
                             "",
@@ -3425,10 +3812,203 @@ def render_panel_sumber_kanan() -> None:
                     st.rerun()
 
 
+def _jalankan_audio_ringkasan(
+    teks_ringkasan: str,
+    gaya_tersimpan: str,
+    suara_aktif: str,
+    api_key: str,
+    provider_name: str,
+    model_name: str,
+    paksa_ulang: bool = False,
+) -> None:
+    """Mengambil audio dari cache workspace atau membuat narasi per-scene baru lalu menyimpannya."""
+    r_hash = _hash_teks(teks_ringkasan)
+    kunci_a = f"{r_hash}:{suara_aktif}"
+    audio_cache = st.session_state.get("audio_cache", {})
+    entri_ada = audio_cache.get(kunci_a)
+
+    if not paksa_ulang and isinstance(entri_ada, dict) and entri_ada.get("file"):
+        bytes_ada = _baca_media_workspace(entri_ada["file"])
+        if bytes_ada:
+            st.session_state["ringkasan_audio_file"] = entri_ada["file"]
+            st.session_state["ringkasan_audio_bytes"] = bytes_ada
+            st.session_state["ringkasan_audio_info"] = entri_ada.get("info")
+            st.session_state["ringkasan_audio_suara"] = suara_aktif
+            st.session_state["ringkasan_audio_durasi_scene"] = deepcopy(entri_ada.get("durasi_scene"))
+            simpan_sesi_aktif_ke_histori()
+            st.toast("Audio dimuat dari cache tersimpan (tanpa render ulang)!", icon=":material/bolt:")
+            return
+
+    daftar_src = st.session_state.get("daftar_sumber", [])
+    judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
+    sb_cache = st.session_state.get("storyboard_cache", {})
+    sb_simpan = None if paksa_ulang else (sb_cache.get(r_hash) or st.session_state.get("ringkasan_storyboard"))
+
+    with st.spinner(f"Menyusun naskah & suara voice over ({suara_aktif})..."):
+        if sb_simpan and sb_simpan.get("scenes"):
+            scenes_vo = sb_simpan["scenes"]
+            pakai_ai_vo = bool(sb_simpan.get("pakai_ai", False))
+        else:
+            scenes_vo, pakai_ai_vo = buat_storyboard_motion_ai(
+                teks_markdown=teks_ringkasan,
+                judul_topik=judul_topik,
+                gaya=gaya_tersimpan,
+                api_key=api_key,
+                provider_name=provider_name,
+                model_name=model_name,
+            )
+            sb_obj = {"scenes": scenes_vo, "pakai_ai": pakai_ai_vo}
+            st.session_state["ringkasan_storyboard"] = sb_obj
+            sb_cache[r_hash] = sb_obj
+            st.session_state["storyboard_cache"] = sb_cache
+
+        audio_bytes, durasi_scene, err_audio, info_suara = buat_audio_per_scene_dan_gabung(
+            scenes_vo, suara_aktif
+        )
+
+    if err_audio or not audio_bytes:
+        st.error(err_audio or "Gagal membuat audio voice over.")
+        return
+
+    nama_file = _simpan_media_workspace(audio_bytes, "audio", _hash_teks(kunci_a), "mp3")
+    audio_cache[kunci_a] = {
+        "file": nama_file,
+        "info": info_suara,
+        "suara": suara_aktif,
+        "durasi_scene": durasi_scene,
+    }
+    st.session_state["audio_cache"] = audio_cache
+    st.session_state["ringkasan_audio_file"] = nama_file
+    st.session_state["ringkasan_audio_bytes"] = audio_bytes
+    st.session_state["ringkasan_audio_info"] = info_suara
+    st.session_state["ringkasan_audio_suara"] = suara_aktif
+    st.session_state["ringkasan_audio_durasi_scene"] = durasi_scene
+    simpan_sesi_aktif_ke_histori()
+
+
+def _jalankan_video_ringkasan(
+    teks_ringkasan: str,
+    gaya_tersimpan: str,
+    suara_aktif: str,
+    api_key: str,
+    provider_name: str,
+    model_name: str,
+    paksa_ulang: bool = False,
+) -> None:
+    """Mengambil video dari cache workspace atau merender 540p 30 FPS lalu menyimpannya ke disk."""
+    r_hash = _hash_teks(teks_ringkasan)
+    kunci_v = f"{r_hash}:{suara_aktif}"
+    video_cache = st.session_state.get("video_cache", {})
+    entri_v = video_cache.get(kunci_v)
+
+    if not paksa_ulang and isinstance(entri_v, dict) and entri_v.get("file"):
+        bytes_v = _baca_media_workspace(entri_v["file"])
+        if bytes_v:
+            st.session_state["ringkasan_video_file"] = entri_v["file"]
+            st.session_state["ringkasan_video_bytes"] = bytes_v
+            st.session_state["ringkasan_video_info"] = entri_v.get("info")
+            st.session_state["ringkasan_video_suara"] = suara_aktif
+            simpan_sesi_aktif_ke_histori()
+            st.toast("Video dimuat dari cache tersimpan (tanpa render ulang)!", icon=":material/bolt:")
+            return
+
+    daftar_src = st.session_state.get("daftar_sumber", [])
+    judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
+    sb_cache = st.session_state.get("storyboard_cache", {})
+    sb_simpan = (None if paksa_ulang else (sb_cache.get(r_hash) or st.session_state.get("ringkasan_storyboard"))) or {}
+
+    audio_cache = st.session_state.get("audio_cache", {})
+    entri_a = audio_cache.get(kunci_v)
+    vo_tersedia = None
+    vo_info_tersedia = None
+    durasi_scene_tersedia = None
+    if not paksa_ulang:
+        if st.session_state.get("ringkasan_audio_suara") == suara_aktif and st.session_state.get("ringkasan_audio_bytes"):
+            vo_tersedia = st.session_state.get("ringkasan_audio_bytes")
+            vo_info_tersedia = st.session_state.get("ringkasan_audio_info")
+            durasi_scene_tersedia = st.session_state.get("ringkasan_audio_durasi_scene")
+        elif isinstance(entri_a, dict) and entri_a.get("file"):
+            bytes_a = _baca_media_workspace(entri_a["file"])
+            if bytes_a:
+                vo_tersedia = bytes_a
+                vo_info_tersedia = entri_a.get("info")
+                durasi_scene_tersedia = entri_a.get("durasi_scene")
+
+    pesan_proses = (
+        "Merender video motion grafis 30 FPS dari voice over yang sudah dibuat..."
+        if vo_tersedia
+        else f"Menyusun naskah AI, voice over, & video 30 FPS ({suara_aktif})..."
+    )
+    with st.spinner(pesan_proses):
+        (
+            mp4_bytes,
+            err_video,
+            info_video,
+            vo_baru,
+            info_vo_baru,
+            durasi_baru,
+            scenes_dipakai,
+            pakai_ai_baru,
+        ) = buat_video_ringkasan(
+            teks_ringkasan,
+            judul_topik=judul_topik,
+            gaya=gaya_tersimpan,
+            label_suara=suara_aktif,
+            voiceover_bytes_ada=vo_tersedia,
+            voiceover_info_ada=vo_info_tersedia,
+            durasi_scene_ada=durasi_scene_tersedia,
+            storyboard_scenes=sb_simpan.get("scenes"),
+            pakai_ai_storyboard=bool(sb_simpan.get("pakai_ai", False)),
+            api_key=api_key,
+            provider_name=provider_name,
+            model_name=model_name,
+        )
+
+    if err_video or not mp4_bytes:
+        st.error(err_video or "Gagal merender video motion grafis.")
+        return
+
+    nama_v = _simpan_media_workspace(mp4_bytes, "video", _hash_teks(kunci_v), "mp4")
+    video_cache[kunci_v] = {
+        "file": nama_v,
+        "info": info_video,
+        "suara": suara_aktif,
+    }
+    st.session_state["video_cache"] = video_cache
+    st.session_state["ringkasan_video_file"] = nama_v
+    st.session_state["ringkasan_video_bytes"] = mp4_bytes
+    st.session_state["ringkasan_video_info"] = info_video
+    st.session_state["ringkasan_video_suara"] = suara_aktif
+
+    if scenes_dipakai:
+        sb_obj = {"scenes": scenes_dipakai, "pakai_ai": pakai_ai_baru}
+        st.session_state["ringkasan_storyboard"] = sb_obj
+        sb_cache[r_hash] = sb_obj
+        st.session_state["storyboard_cache"] = sb_cache
+
+    if not vo_tersedia and vo_baru:
+        nama_a = _simpan_media_workspace(vo_baru, "audio", _hash_teks(kunci_v), "mp3")
+        audio_cache[kunci_v] = {
+            "file": nama_a,
+            "info": info_vo_baru,
+            "suara": suara_aktif,
+            "durasi_scene": durasi_baru,
+        }
+        st.session_state["audio_cache"] = audio_cache
+        st.session_state["ringkasan_audio_file"] = nama_a
+        st.session_state["ringkasan_audio_bytes"] = vo_baru
+        st.session_state["ringkasan_audio_info"] = info_vo_baru
+        st.session_state["ringkasan_audio_suara"] = suara_aktif
+        st.session_state["ringkasan_audio_durasi_scene"] = durasi_baru
+
+    simpan_sesi_aktif_ke_histori()
+    st.toast("Video motion grafis 30 FPS siap ditonton!", icon=":material/movie:")
+
+
 def render_tab_ringkasan(
     materi: str, api_key: str, provider_name: str, model_name: str
 ) -> None:
-    """Merender Tab 1: Ringkasan catatan dengan gaya pilihan dan tombol unduh .md."""
+    """Merender Tab 1: Ringkasan catatan dengan cache anti-render ulang, audio, dan video 30 FPS."""
     panduan_gaya = {
         "Ringkas": "Padat, langsung ke inti pembahasan, dan mudah dibaca dalam 1–2 menit.",
         "Mendalam": "Menjelaskan hubungan antar konsep secara menyeluruh dengan detail penting dari materi.",
@@ -3461,21 +4041,36 @@ def render_tab_ringkasan(
         gaya_aktif = gaya_ringkasan or "Ringkas"
         st.caption(f"Fokus gaya **{gaya_aktif}**: {panduan_gaya[gaya_aktif]}")
 
-    if klik_ringkas:
+    paksa_ulang_ringkasan = bool(st.session_state.pop("_paksa_ulang_ringkasan", False))
+    if klik_ringkas or paksa_ulang_ringkasan:
         if not materi:
             st.warning(
                 "Klik tombol **Tambahkan sumber** di panel kanan dan pastikan minimal satu sumber dicentang aktif.",
                 title="Belum ada sumber materi aktif",
                 icon=":material/warning:",
             )
-        elif not api_key:
-            st.warning(
-                "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
-                title="API key belum diisi",
-                icon=":material/key:",
-            )
         else:
-            prompt = f"""Tugas: Buat ringkasan materi belajar dalam Bahasa Indonesia berdasarkan HANYA pada teks sumber-sumber materi di bawah ini.
+            materi_hash = _hash_teks(materi)
+            kunci_r = f"{materi_hash}:{gaya_aktif}"
+            ringkasan_cache = st.session_state.get("ringkasan_cache", {})
+            entri_r = ringkasan_cache.get(kunci_r)
+
+            if not paksa_ulang_ringkasan and isinstance(entri_r, dict) and entri_r.get("hasil"):
+                st.session_state["ringkasan_hasil"] = entri_r["hasil"]
+                st.session_state["ringkasan_gaya"] = entri_r.get("gaya", gaya_aktif)
+                st.session_state["ringkasan_waktu"] = entri_r.get("waktu", "-")
+                st.session_state["ringkasan_materi_hash"] = materi_hash
+                _sinkronkan_media_untuk_ringkasan_aktif()
+                simpan_sesi_aktif_ke_histori()
+                st.toast("Ringkasan dimuat dari cache tersimpan (tanpa generate ulang)!", icon=":material/bolt:")
+            elif not api_key:
+                st.warning(
+                    "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
+                    title="API key belum diisi",
+                    icon=":material/key:",
+                )
+            else:
+                prompt = f"""Tugas: Buat ringkasan materi belajar dalam Bahasa Indonesia berdasarkan HANYA pada teks sumber-sumber materi di bawah ini.
 
 Aturan wajib:
 1. Jangan mengarang fakta atau rumus yang tidak ada di dalam sumber materi (anti-halusinasi).
@@ -3496,40 +4091,53 @@ MATERI BELAJAR:
 {materi}
 \"\"\"
 """
-            with st.spinner("Sedang merangkum seluruh sumber aktif..."):
-                sukses, hasil = panggil_ai(
-                    prompt=prompt,
-                    api_key=api_key,
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    temperature=0.3,
-                    json_mode=False,
-                )
+                with st.spinner("Sedang merangkum seluruh sumber aktif..."):
+                    sukses, hasil = panggil_ai(
+                        prompt=prompt,
+                        api_key=api_key,
+                        provider_name=provider_name,
+                        model_name=model_name,
+                        temperature=0.3,
+                        json_mode=False,
+                    )
 
-            if sukses:
-                st.session_state["ringkasan_hasil"] = hasil
-                st.session_state["ringkasan_gaya"] = gaya_aktif
-                st.session_state["ringkasan_waktu"] = datetime.now().strftime("%d-%m-%Y %H:%M")
-                st.session_state["ringkasan_audio_bytes"] = None
-                st.session_state["ringkasan_audio_info"] = None
-                st.session_state["ringkasan_audio_suara"] = None
-                st.session_state["ringkasan_audio_durasi_scene"] = None
-                st.session_state["ringkasan_storyboard"] = None
-                st.session_state["ringkasan_video_bytes"] = None
-                st.session_state["ringkasan_video_info"] = None
-                simpan_sesi_aktif_ke_histori()
-                st.toast("Ringkasan catatan selesai dibuat!", icon=":material/check_circle:")
-            else:
-                st.error(hasil, title="Gagal membuat ringkasan", icon=":material/error:")
+                if sukses:
+                    waktu_kini = datetime.now().strftime("%d-%m-%Y %H:%M")
+                    st.session_state["ringkasan_hasil"] = hasil
+                    st.session_state["ringkasan_gaya"] = gaya_aktif
+                    st.session_state["ringkasan_waktu"] = waktu_kini
+                    st.session_state["ringkasan_materi_hash"] = materi_hash
+                    ringkasan_cache[kunci_r] = {
+                        "hasil": hasil,
+                        "gaya": gaya_aktif,
+                        "waktu": waktu_kini,
+                        "materi_hash": materi_hash,
+                    }
+                    st.session_state["ringkasan_cache"] = ringkasan_cache
+                    st.session_state["ringkasan_audio_bytes"] = None
+                    st.session_state["ringkasan_audio_file"] = None
+                    st.session_state["ringkasan_audio_info"] = None
+                    st.session_state["ringkasan_audio_suara"] = None
+                    st.session_state["ringkasan_audio_durasi_scene"] = None
+                    st.session_state["ringkasan_storyboard"] = None
+                    st.session_state["ringkasan_video_bytes"] = None
+                    st.session_state["ringkasan_video_file"] = None
+                    st.session_state["ringkasan_video_info"] = None
+                    st.session_state["ringkasan_video_suara"] = None
+                    simpan_sesi_aktif_ke_histori()
+                    st.toast("Ringkasan catatan selesai dibuat!", icon=":material/check_circle:")
+                else:
+                    st.error(hasil, title="Gagal membuat ringkasan", icon=":material/error:")
 
     if st.session_state.get("ringkasan_hasil"):
         gaya_tersimpan = st.session_state.get("ringkasan_gaya", "-")
         waktu_tersimpan = st.session_state.get("ringkasan_waktu", "-")
+        teks_ringkasan_aktif = st.session_state["ringkasan_hasil"]
         konten_unduh = (
             f"# Ringkasan Belajar StudyBuddy AI\n"
             f"- Gaya: {gaya_tersimpan}\n"
             f"- Waktu: {waktu_tersimpan}\n\n"
-            f"{st.session_state['ringkasan_hasil']}\n"
+            f"{teks_ringkasan_aktif}\n"
         )
 
         with st.container(border=True):
@@ -3541,6 +4149,15 @@ MATERI BELAJAR:
                 with st.container(horizontal=True, vertical_alignment="center"):
                     st.badge(gaya_tersimpan, icon=":material/style:", color="primary")
                     st.caption(f"Dibuat pada {waktu_tersimpan}")
+                    if st.button(
+                        "Buat ulang",
+                        icon=":material/refresh:",
+                        type="tertiary",
+                        key="btn_buat_ulang_ringkasan",
+                        help="Minta AI membuat versi ringkasan baru",
+                    ):
+                        st.session_state["_paksa_ulang_ringkasan"] = True
+                        st.rerun()
                 with st.container(horizontal=True, vertical_alignment="center"):
                     suara_pilihan = st.segmented_control(
                         "Suara audio",
@@ -3551,104 +4168,39 @@ MATERI BELAJAR:
                         label_visibility="collapsed",
                         key="pilihan_suara_ctrl",
                     )
+                    suara_aktif = suara_pilihan or "Gadis (Wanita)"
+                    _sinkronkan_media_untuk_ringkasan_aktif(suara_aktif)
+
                     if st.button(
                         "Dengarkan audio",
                         icon=":material/volume_up:",
                         key="btn_audio_ringkasan",
                         width="content",
                     ):
-                        suara_aktif = suara_pilihan or "Gadis (Wanita)"
-                        daftar_src = st.session_state.get("daftar_sumber", [])
-                        judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
-                        sb_simpan = st.session_state.get("ringkasan_storyboard")
-                        with st.spinner(f"Menyusun naskah & suara voice over ({suara_aktif})..."):
-                            if sb_simpan and sb_simpan.get("scenes"):
-                                scenes_vo = sb_simpan["scenes"]
-                                pakai_ai_vo = bool(sb_simpan.get("pakai_ai", False))
-                            else:
-                                scenes_vo, pakai_ai_vo = buat_storyboard_motion_ai(
-                                    teks_markdown=st.session_state["ringkasan_hasil"],
-                                    judul_topik=judul_topik,
-                                    gaya=gaya_tersimpan,
-                                    api_key=api_key,
-                                    provider_name=provider_name,
-                                    model_name=model_name,
-                                )
-                                st.session_state["ringkasan_storyboard"] = {
-                                    "scenes": scenes_vo,
-                                    "pakai_ai": pakai_ai_vo,
-                                }
-                            audio_bytes, durasi_scene, err_audio, info_suara = buat_audio_per_scene_dan_gabung(
-                                scenes_vo, suara_aktif
-                            )
-                        if err_audio:
-                            st.error(err_audio)
-                        else:
-                            st.session_state["ringkasan_audio_bytes"] = audio_bytes
-                            st.session_state["ringkasan_audio_info"] = info_suara
-                            st.session_state["ringkasan_audio_suara"] = suara_aktif
-                            st.session_state["ringkasan_audio_durasi_scene"] = durasi_scene
+                        _jalankan_audio_ringkasan(
+                            teks_ringkasan=teks_ringkasan_aktif,
+                            gaya_tersimpan=gaya_tersimpan,
+                            suara_aktif=suara_aktif,
+                            api_key=api_key,
+                            provider_name=provider_name,
+                            model_name=model_name,
+                            paksa_ulang=False,
+                        )
                     if st.button(
                         "Buat video",
                         icon=":material/movie:",
                         key="btn_video_ringkasan",
                         width="content",
                     ):
-                        suara_aktif = suara_pilihan or "Gadis (Wanita)"
-                        daftar_src = st.session_state.get("daftar_sumber", [])
-                        judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
-                        sb_simpan = st.session_state.get("ringkasan_storyboard") or {}
-                        suara_sama = st.session_state.get("ringkasan_audio_suara") == suara_aktif
-                        vo_tersedia = st.session_state.get("ringkasan_audio_bytes") if suara_sama else None
-                        vo_info_tersedia = st.session_state.get("ringkasan_audio_info") if suara_sama else None
-                        durasi_scene_tersedia = (
-                            st.session_state.get("ringkasan_audio_durasi_scene") if suara_sama else None
+                        _jalankan_video_ringkasan(
+                            teks_ringkasan=teks_ringkasan_aktif,
+                            gaya_tersimpan=gaya_tersimpan,
+                            suara_aktif=suara_aktif,
+                            api_key=api_key,
+                            provider_name=provider_name,
+                            model_name=model_name,
+                            paksa_ulang=False,
                         )
-                        pesan_proses = (
-                            "Merender video motion grafis 30 FPS dari voice over yang sudah dibuat..."
-                            if vo_tersedia
-                            else f"Menyusun naskah AI, voice over, & video 30 FPS ({suara_aktif})..."
-                        )
-                        with st.spinner(pesan_proses):
-                            (
-                                mp4_bytes,
-                                err_video,
-                                info_video,
-                                vo_baru,
-                                info_vo_baru,
-                                durasi_baru,
-                                scenes_dipakai,
-                                pakai_ai_baru,
-                            ) = buat_video_ringkasan(
-                                st.session_state["ringkasan_hasil"],
-                                judul_topik=judul_topik,
-                                gaya=gaya_tersimpan,
-                                label_suara=suara_aktif,
-                                voiceover_bytes_ada=vo_tersedia,
-                                voiceover_info_ada=vo_info_tersedia,
-                                durasi_scene_ada=durasi_scene_tersedia,
-                                storyboard_scenes=sb_simpan.get("scenes"),
-                                pakai_ai_storyboard=bool(sb_simpan.get("pakai_ai", False)),
-                                api_key=api_key,
-                                provider_name=provider_name,
-                                model_name=model_name,
-                            )
-                        if err_video:
-                            st.error(err_video)
-                        else:
-                            st.session_state["ringkasan_video_bytes"] = mp4_bytes
-                            st.session_state["ringkasan_video_info"] = info_video
-                            if scenes_dipakai:
-                                st.session_state["ringkasan_storyboard"] = {
-                                    "scenes": scenes_dipakai,
-                                    "pakai_ai": pakai_ai_baru,
-                                }
-                            if not vo_tersedia and vo_baru:
-                                st.session_state["ringkasan_audio_bytes"] = vo_baru
-                                st.session_state["ringkasan_audio_info"] = info_vo_baru
-                                st.session_state["ringkasan_audio_suara"] = suara_aktif
-                                st.session_state["ringkasan_audio_durasi_scene"] = durasi_baru
-                            st.toast("Video motion grafis 30 FPS siap ditonton!", icon=":material/movie:")
                     st.download_button(
                         label="Unduh (.md)",
                         data=konten_unduh.encode("utf-8"),
@@ -3665,16 +4217,34 @@ MATERI BELAJAR:
                     vertical_alignment="center",
                 ):
                     st.caption(st.session_state.get("ringkasan_audio_info") or "Audio ringkasan")
-                    st.download_button(
-                        label="Unduh audio (.mp3)",
-                        data=st.session_state["ringkasan_audio_bytes"],
-                        file_name="ringkasan_studybuddy.mp3",
-                        mime="audio/mpeg",
-                        icon=":material/audio_file:",
-                        type="tertiary",
-                        key="btn_unduh_mp3",
-                        width="content",
-                    )
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        if st.button(
+                            "Render ulang",
+                            icon=":material/refresh:",
+                            type="tertiary",
+                            key="btn_ulang_audio",
+                            help="Buat ulang suara audio baru",
+                        ):
+                            _jalankan_audio_ringkasan(
+                                teks_ringkasan=teks_ringkasan_aktif,
+                                gaya_tersimpan=gaya_tersimpan,
+                                suara_aktif=suara_aktif,
+                                api_key=api_key,
+                                provider_name=provider_name,
+                                model_name=model_name,
+                                paksa_ulang=True,
+                            )
+                            st.rerun()
+                        st.download_button(
+                            label="Unduh audio (.mp3)",
+                            data=st.session_state["ringkasan_audio_bytes"],
+                            file_name="ringkasan_studybuddy.mp3",
+                            mime="audio/mpeg",
+                            icon=":material/audio_file:",
+                            type="tertiary",
+                            key="btn_unduh_mp3",
+                            width="content",
+                        )
                 st.audio(st.session_state["ringkasan_audio_bytes"], format="audio/mp3")
 
             if st.session_state.get("ringkasan_video_bytes"):
@@ -3684,19 +4254,37 @@ MATERI BELAJAR:
                     vertical_alignment="center",
                 ):
                     st.caption(st.session_state.get("ringkasan_video_info") or "Video motion grafis 30 FPS")
-                    st.download_button(
-                        label="Unduh video (.mp4)",
-                        data=st.session_state["ringkasan_video_bytes"],
-                        file_name="video_ringkasan_studybuddy.mp4",
-                        mime="video/mp4",
-                        icon=":material/video_file:",
-                        type="tertiary",
-                        key="btn_unduh_mp4",
-                        width="content",
-                    )
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        if st.button(
+                            "Render ulang",
+                            icon=":material/refresh:",
+                            type="tertiary",
+                            key="btn_ulang_video",
+                            help="Render ulang video motion grafis baru",
+                        ):
+                            _jalankan_video_ringkasan(
+                                teks_ringkasan=teks_ringkasan_aktif,
+                                gaya_tersimpan=gaya_tersimpan,
+                                suara_aktif=suara_aktif,
+                                api_key=api_key,
+                                provider_name=provider_name,
+                                model_name=model_name,
+                                paksa_ulang=True,
+                            )
+                            st.rerun()
+                        st.download_button(
+                            label="Unduh video (.mp4)",
+                            data=st.session_state["ringkasan_video_bytes"],
+                            file_name="video_ringkasan_studybuddy.mp4",
+                            mime="video/mp4",
+                            icon=":material/video_file:",
+                            type="tertiary",
+                            key="btn_unduh_mp4",
+                            width="content",
+                        )
                 st.video(st.session_state["ringkasan_video_bytes"], format="video/mp4")
 
-            st.markdown(st.session_state["ringkasan_hasil"])
+            st.markdown(teks_ringkasan_aktif)
 
 
 def render_tab_kuis(
@@ -3729,27 +4317,50 @@ def render_tab_kuis(
             )
 
     level_aktif = tingkat_kesulitan or "Sedang"
+    paksa_ulang_kuis = bool(st.session_state.pop("_paksa_ulang_kuis", False))
 
-    if klik_buat_kuis:
+    if klik_buat_kuis or paksa_ulang_kuis:
         if not materi:
             st.warning(
                 "Klik tombol **Tambahkan sumber** di panel kanan dan pastikan minimal satu sumber dicentang aktif.",
                 title="Belum ada sumber materi aktif",
                 icon=":material/warning:",
             )
-        elif not api_key:
-            st.warning(
-                "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
-                title="API key belum diisi",
-                icon=":material/key:",
-            )
         else:
-            panduan_kesulitan = {
-                "Mudah": "Menguji ingatan definisi dasar dan fakta eksplisit dalam materi.",
-                "Sedang": "Menguji pemahaman konsep, hubungan sebab-akibat, dan contoh penerapan.",
-                "Sulit": "Menguji analisis mendalam, perbandingan konsep, atau studi kasus berbasis materi.",
-            }
-            prompt = f"""Buatlah tepat {jumlah_soal} soal pilihan ganda dalam Bahasa Indonesia dengan tingkat kesulitan "{level_aktif}" ({panduan_kesulitan[level_aktif]}) yang bersumber HANYA dari materi di bawah ini.
+            materi_hash = _hash_teks(materi)
+            kunci_k = f"{materi_hash}:{jumlah_soal}:{level_aktif}"
+            kuis_cache = st.session_state.get("kuis_cache", {})
+            entri_k = kuis_cache.get(kunci_k)
+
+            if not paksa_ulang_kuis and isinstance(entri_k, dict) and entri_k.get("data"):
+                st.session_state["kuis_id"] += 1
+                st.session_state["kuis_data"] = deepcopy(entri_k["data"])
+                st.session_state["kuis_raw_fallback"] = None
+                st.session_state["kuis_jawaban_user"] = _normalisasi_jawaban_kuis(
+                    entri_k.get("jawaban_user")
+                )
+                st.session_state["kuis_sudah_dinilai"] = bool(entri_k.get("sudah_dinilai", False))
+                st.session_state["kuis_pengaturan"] = deepcopy(
+                    entri_k.get(
+                        "pengaturan",
+                        {"jumlah": len(entri_k["data"]), "kesulitan": level_aktif, "materi_hash": materi_hash},
+                    )
+                )
+                simpan_sesi_aktif_ke_histori()
+                st.toast("Kuis dimuat dari cache tersimpan (tanpa generate ulang)!", icon=":material/bolt:")
+            elif not api_key:
+                st.warning(
+                    "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
+                    title="API key belum diisi",
+                    icon=":material/key:",
+                )
+            else:
+                panduan_kesulitan = {
+                    "Mudah": "Menguji ingatan definisi dasar dan fakta eksplisit dalam materi.",
+                    "Sedang": "Menguji pemahaman konsep, hubungan sebab-akibat, dan contoh penerapan.",
+                    "Sulit": "Menguji analisis mendalam, perbandingan konsep, atau studi kasus berbasis materi.",
+                }
+                prompt = f"""Buatlah tepat {jumlah_soal} soal pilihan ganda dalam Bahasa Indonesia dengan tingkat kesulitan "{level_aktif}" ({panduan_kesulitan[level_aktif]}) yang bersumber HANYA dari materi di bawah ini.
 
 Aturan wajib:
 1. Jangan membuat pertanyaan di luar isi materi.
@@ -3778,38 +4389,47 @@ MATERI BELAJAR:
 {materi}
 \"\"\"
 """
-            with st.spinner(f"Sedang menyusun {jumlah_soal} soal kuis ({level_aktif})..."):
-                sukses, hasil = panggil_ai(
-                    prompt=prompt,
-                    api_key=api_key,
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    temperature=0.3,
-                    json_mode=True,
-                )
-
-            if not sukses:
-                st.error(hasil, title="Gagal membuat kuis", icon=":material/error:")
-            else:
-                daftar_soal, pesan_error_json = bersihkan_dan_parse_json_kuis(hasil)
-                if daftar_soal is None:
-                    st.session_state["kuis_raw_fallback"] = hasil
-                    st.warning(pesan_error_json, title="Format kuis perlu diulang", icon=":material/warning:")
-                else:
-                    st.session_state["kuis_id"] += 1
-                    st.session_state["kuis_data"] = daftar_soal
-                    st.session_state["kuis_raw_fallback"] = None
-                    st.session_state["kuis_jawaban_user"] = {}
-                    st.session_state["kuis_sudah_dinilai"] = False
-                    st.session_state["kuis_pengaturan"] = {
-                        "jumlah": len(daftar_soal),
-                        "kesulitan": level_aktif,
-                    }
-                    simpan_sesi_aktif_ke_histori()
-                    st.toast(
-                        f"Kuis siap dikerjakan ({len(daftar_soal)} soal · {level_aktif}).",
-                        icon=":material/check_circle:",
+                with st.spinner(f"Sedang menyusun {jumlah_soal} soal kuis ({level_aktif})..."):
+                    sukses, hasil = panggil_ai(
+                        prompt=prompt,
+                        api_key=api_key,
+                        provider_name=provider_name,
+                        model_name=model_name,
+                        temperature=0.3,
+                        json_mode=True,
                     )
+
+                if not sukses:
+                    st.error(hasil, title="Gagal membuat kuis", icon=":material/error:")
+                else:
+                    daftar_soal, pesan_error_json = bersihkan_dan_parse_json_kuis(hasil)
+                    if daftar_soal is None:
+                        st.session_state["kuis_raw_fallback"] = hasil
+                        st.warning(pesan_error_json, title="Format kuis perlu diulang", icon=":material/warning:")
+                    else:
+                        pengaturan_baru = {
+                            "jumlah": len(daftar_soal),
+                            "kesulitan": level_aktif,
+                            "materi_hash": materi_hash,
+                        }
+                        st.session_state["kuis_id"] += 1
+                        st.session_state["kuis_data"] = daftar_soal
+                        st.session_state["kuis_raw_fallback"] = None
+                        st.session_state["kuis_jawaban_user"] = {}
+                        st.session_state["kuis_sudah_dinilai"] = False
+                        st.session_state["kuis_pengaturan"] = pengaturan_baru
+                        kuis_cache[kunci_k] = {
+                            "data": deepcopy(daftar_soal),
+                            "jawaban_user": {},
+                            "sudah_dinilai": False,
+                            "pengaturan": deepcopy(pengaturan_baru),
+                        }
+                        st.session_state["kuis_cache"] = kuis_cache
+                        simpan_sesi_aktif_ke_histori()
+                        st.toast(
+                            f"Kuis siap dikerjakan ({len(daftar_soal)} soal · {level_aktif}).",
+                            icon=":material/check_circle:",
+                        )
 
     if st.session_state.get("kuis_raw_fallback"):
         with st.expander("Lihat respons mentah AI (untuk pengecekan)", icon=":material/code:", expanded=False):
@@ -3821,10 +4441,28 @@ MATERI BELAJAR:
 
     info_kuis = st.session_state.get("kuis_pengaturan", {})
     kuis_id = st.session_state.get("kuis_id", 0)
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.badge(f"Kuis #{kuis_id}", icon=":material/assignment:", color="primary")
-        st.badge(f"{len(daftar_kuis)} soal", color="blue")
-        st.badge(info_kuis.get("kesulitan", "-"), color="orange")
+    kunci_k_aktif = (
+        f"{info_kuis.get('materi_hash') or _hash_teks(materi)}:"
+        f"{info_kuis.get('jumlah') or len(daftar_kuis)}:{info_kuis.get('kesulitan') or level_aktif}"
+    )
+    with st.container(
+        horizontal=True,
+        horizontal_alignment="distribute",
+        vertical_alignment="center",
+    ):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.badge(f"Kuis #{kuis_id}", icon=":material/assignment:", color="primary")
+            st.badge(f"{len(daftar_kuis)} soal", color="blue")
+            st.badge(info_kuis.get("kesulitan", "-"), color="orange")
+        if st.button(
+            "Buat soal baru",
+            icon=":material/refresh:",
+            type="tertiary",
+            key="btn_buat_soal_baru",
+            help="Buat variasi soal kuis baru dari AI",
+        ):
+            st.session_state["_paksa_ulang_kuis"] = True
+            st.rerun()
 
     with st.form(key=f"form_kuis_{kuis_id}", border=True):
         jawaban_terkumpul = {}
@@ -3858,6 +4496,11 @@ MATERI BELAJAR:
     if submit_kuis:
         st.session_state["kuis_jawaban_user"] = jawaban_terkumpul
         st.session_state["kuis_sudah_dinilai"] = True
+        kuis_cache = st.session_state.get("kuis_cache", {})
+        if isinstance(kuis_cache.get(kunci_k_aktif), dict):
+            kuis_cache[kunci_k_aktif]["jawaban_user"] = deepcopy(jawaban_terkumpul)
+            kuis_cache[kunci_k_aktif]["sudah_dinilai"] = True
+            st.session_state["kuis_cache"] = kuis_cache
         simpan_sesi_aktif_ke_histori()
 
     if st.session_state.get("kuis_sudah_dinilai"):
@@ -3885,6 +4528,11 @@ MATERI BELAJAR:
                     st.session_state["kuis_id"] += 1
                     st.session_state["kuis_jawaban_user"] = {}
                     st.session_state["kuis_sudah_dinilai"] = False
+                    kuis_cache = st.session_state.get("kuis_cache", {})
+                    if isinstance(kuis_cache.get(kunci_k_aktif), dict):
+                        kuis_cache[kunci_k_aktif]["jawaban_user"] = {}
+                        kuis_cache[kunci_k_aktif]["sudah_dinilai"] = False
+                        st.session_state["kuis_cache"] = kuis_cache
                     simpan_sesi_aktif_ke_histori()
                     st.rerun()
 
@@ -3980,82 +4628,120 @@ def render_tab_konsep(
             )
 
     gaya_aktif = gaya_penjelasan or "Analogi pemula"
+    req_ulang = st.session_state.pop("_ulang_konsep_req", None)
 
-    if klik_jelaskan:
-        topik_bersih = topik_user.strip()
+    if klik_jelaskan or isinstance(req_ulang, dict):
+        if isinstance(req_ulang, dict):
+            topik_bersih = str(req_ulang.get("topik", "")).strip()
+            gaya_pakai = str(req_ulang.get("gaya", gaya_aktif))
+            konteks_pakai = bool(req_ulang.get("pakai_konteks", pakai_konteks))
+            paksa_ulang_konsep = True
+        else:
+            topik_bersih = topik_user.strip()
+            gaya_pakai = gaya_aktif
+            konteks_pakai = pakai_konteks
+            paksa_ulang_konsep = False
+
         if not topik_bersih:
             st.warning(
                 "Tuliskan istilah atau topik yang ingin dijelaskan terlebih dahulu.",
                 title="Topik masih kosong",
                 icon=":material/warning:",
             )
-        elif pakai_konteks and not materi:
+        elif konteks_pakai and not materi:
             st.warning(
                 "Tambahkan & centang sumber di panel kanan, atau matikan toggle konteks untuk bertanya secara umum.",
                 title="Sumber konteks belum tersedia",
                 icon=":material/warning:",
             )
-        elif not api_key:
-            st.warning(
-                "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
-                title="API key belum diisi",
-                icon=":material/key:",
-            )
         else:
-            instruksi_gaya = {
-                "Analogi pemula": "Gunakan perumpamaan sehari-hari yang sederhana dan mudah dibayangkan pemula, lalu kaitkan kembali ke definisi konsepnya.",
-                "Langkah demi langkah": "Jelaskan secara runtut langkah 1, 2, 3 dari dasar hingga paham alurnya.",
-                "Contoh nyata": "Berikan 2 contoh konkret di dunia nyata/studi kasus agar konsep langsung terbayang penerapannya.",
-            }
+            kunci_konsep = (
+                f"{topik_bersih.lower()}|{gaya_pakai}|{int(konteks_pakai)}|"
+                f"{_hash_teks(materi) if konteks_pakai else 'umum'}"
+            )
+            riwayat_ada = st.session_state.get("riwayat_konsep", [])
+            indeks_cache = (
+                next((i for i, it in enumerate(riwayat_ada) if it.get("cache_key") == kunci_konsep), None)
+                if not paksa_ulang_konsep
+                else None
+            )
 
-            if pakai_konteks:
-                blok_konteks = (
-                    "Gunakan SUMBER MATERI BELAJAR di bawah ini sebagai sumber utama penjelasan. "
-                    "Jika ada detail yang tidak tercantum di materi, katakan dengan jujur bagian mana "
-                    "yang berasal dari materi dan mana yang merupakan pengetahuan dasar tambahan.\n\n"
-                    f"SUMBER MATERI BELAJAR:\n\"\"\"\n{materi}\n\"\"\""
+            if indeks_cache is not None:
+                item_pulih = riwayat_ada.pop(indeks_cache)
+                item_pulih["waktu"] = datetime.now().strftime("%H:%M:%S")
+                riwayat_ada.insert(0, item_pulih)
+                st.session_state["riwayat_konsep"] = riwayat_ada
+                simpan_sesi_aktif_ke_histori()
+                st.toast(
+                    "Penjelasan dimuat dari riwayat tersimpan (tanpa generate ulang)!",
+                    icon=":material/bolt:",
+                )
+            elif not api_key:
+                st.warning(
+                    "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
+                    title="API key belum diisi",
+                    icon=":material/key:",
                 )
             else:
-                blok_konteks = (
-                    "Jelaskan menggunakan pengetahuan umum akademik yang akurat, ringkas, dan ramah pemula."
-                )
+                instruksi_gaya = {
+                    "Analogi pemula": "Gunakan perumpamaan sehari-hari yang sederhana dan mudah dibayangkan pemula, lalu kaitkan kembali ke definisi konsepnya.",
+                    "Langkah demi langkah": "Jelaskan secara runtut langkah 1, 2, 3 dari dasar hingga paham alurnya.",
+                    "Contoh nyata": "Berikan 2 contoh konkret di dunia nyata/studi kasus agar konsep langsung terbayang penerapannya.",
+                }
 
-            prompt = f"""Pertanyaan / Topik dari pelajar: "{topik_bersih}"
-Gaya penjelasan diminta: {gaya_aktif} ({instruksi_gaya[gaya_aktif]})
+                if konteks_pakai:
+                    blok_konteks = (
+                        "Gunakan SUMBER MATERI BELAJAR di bawah ini sebagai sumber utama penjelasan. "
+                        "Jika ada detail yang tidak tercantum di materi, katakan dengan jujur bagian mana "
+                        "yang berasal dari materi dan mana yang merupakan pengetahuan dasar tambahan.\n\n"
+                        f"SUMBER MATERI BELAJAR:\n\"\"\"\n{materi}\n\"\"\""
+                    )
+                else:
+                    blok_konteks = (
+                        "Jelaskan menggunakan pengetahuan umum akademik yang akurat, ringkas, dan ramah pemula."
+                    )
+
+                prompt = f"""Pertanyaan / Topik dari pelajar: "{topik_bersih}"
+Gaya penjelasan diminta: {gaya_pakai} ({instruksi_gaya.get(gaya_pakai, instruksi_gaya["Analogi pemula"])})
 Bahasa: Bahasa Indonesia yang jelas dan terstruktur.
 
 {blok_konteks}
 
 Format jawaban yang rapi:
 1. **Inti Singkat (1-2 kalimat)**
-2. **Penjelasan ({gaya_aktif})**
+2. **Penjelasan ({gaya_pakai})**
 3. **Ringkasan Pengingat (1 poin kunci agar mudah dihafal)**
 """
-            with st.spinner("Sedang menyiapkan penjelasan..."):
-                sukses, hasil = panggil_ai(
-                    prompt=prompt,
-                    api_key=api_key,
-                    provider_name=provider_name,
-                    model_name=model_name,
-                    temperature=0.4,
-                    json_mode=False,
-                )
+                with st.spinner("Sedang menyiapkan penjelasan..."):
+                    sukses, hasil = panggil_ai(
+                        prompt=prompt,
+                        api_key=api_key,
+                        provider_name=provider_name,
+                        model_name=model_name,
+                        temperature=0.4,
+                        json_mode=False,
+                    )
 
-            if sukses:
-                st.session_state["riwayat_konsep"].insert(
-                    0,
-                    {
-                        "topik": topik_bersih,
-                        "gaya": gaya_aktif,
-                        "pakai_konteks": pakai_konteks,
-                        "jawaban": hasil,
-                        "waktu": datetime.now().strftime("%H:%M:%S"),
-                    },
-                )
-                simpan_sesi_aktif_ke_histori()
-                st.toast("Penjelasan konsep selesai dibuat!", icon=":material/check_circle:")
-            else:
-                st.error(hasil, title="Gagal menjelaskan konsep", icon=":material/error:")
+                if sukses:
+                    riwayat_baru = [
+                        it for it in st.session_state.get("riwayat_konsep", []) if it.get("cache_key") != kunci_konsep
+                    ]
+                    riwayat_baru.insert(
+                        0,
+                        {
+                            "topik": topik_bersih,
+                            "gaya": gaya_pakai,
+                            "pakai_konteks": konteks_pakai,
+                            "jawaban": hasil,
+                            "waktu": datetime.now().strftime("%H:%M:%S"),
+                            "cache_key": kunci_konsep,
+                        },
+                    )
+                    st.session_state["riwayat_konsep"] = riwayat_baru
+                    simpan_sesi_aktif_ke_histori()
+                    st.toast("Penjelasan konsep selesai dibuat!", icon=":material/check_circle:")
+                else:
+                    st.error(hasil, title="Gagal menjelaskan konsep", icon=":material/error:")
 
     riwayat = st.session_state.get("riwayat_konsep", [])
     if riwayat:
@@ -4084,9 +4770,26 @@ Format jawaban yang rapi:
                 expanded=(indeks == 0),
                 icon=":material/chat_bubble_outline:",
             ):
-                with st.container(horizontal=True):
-                    st.badge(item["gaya"], color="primary")
-                    st.badge(label_konteks, color="green" if item["pakai_konteks"] else "gray")
+                with st.container(
+                    horizontal=True,
+                    horizontal_alignment="distribute",
+                    vertical_alignment="center",
+                ):
+                    with st.container(horizontal=True, vertical_alignment="center"):
+                        st.badge(item["gaya"], color="primary")
+                        st.badge(label_konteks, color="green" if item["pakai_konteks"] else "gray")
+                    if st.button(
+                        "Jelaskan ulang",
+                        icon=":material/refresh:",
+                        type="tertiary",
+                        key=f"btn_ulang_konsep_{indeks}",
+                    ):
+                        st.session_state["_ulang_konsep_req"] = {
+                            "topik": item["topik"],
+                            "gaya": item["gaya"],
+                            "pakai_konteks": item["pakai_konteks"],
+                        }
+                        st.rerun()
                 st.markdown(item["jawaban"])
 
 
