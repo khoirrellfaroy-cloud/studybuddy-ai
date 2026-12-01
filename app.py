@@ -72,6 +72,7 @@ except ImportError:
 # Lokasi aset logo lokal agar aman di Windows maupun Streamlit Community Cloud
 BASE_DIR = Path(__file__).resolve().parent
 LOGO_PATH = BASE_DIR / "assets" / "logo.png"
+LOGO_DARK_PATH = BASE_DIR / "assets" / "logo_dark.png"
 ICON_PATH = BASE_DIR / "assets" / "icon.png"
 FONT_BOLD_PATH = BASE_DIR / "assets" / "fonts" / "PlusJakartaSans-ExtraBold.ttf"
 FONT_SEMI_PATH = BASE_DIR / "assets" / "fonts" / "PlusJakartaSans-SemiBold.ttf"
@@ -101,7 +102,7 @@ KONFIGURASI_PROVIDER = {
         ],
         "default_model": "openrouter/free",
         "label_kunci": "OpenRouter API key",
-        "placeholder_kunci": "Tempel API key sk-or-...",
+        "placeholder_kunci": "Tempel API key sk-or-…",
         "tautan_kunci": "https://openrouter.ai/keys",
         "info_kunci": "Gratis tanpa kartu kredit. Model openrouter/free otomatis memilih server yang tidak sibuk.",
     },
@@ -115,7 +116,7 @@ KONFIGURASI_PROVIDER = {
         ],
         "default_model": "llama-3.3-70b-versatile",
         "label_kunci": "Groq API key",
-        "placeholder_kunci": "Tempel API key gsk_...",
+        "placeholder_kunci": "Tempel API key gsk_…",
         "tautan_kunci": "https://console.groq.com/keys",
         "info_kunci": "Daftar gratis di Groq Console lalu buat API key baru tanpa kartu kredit.",
     },
@@ -486,7 +487,7 @@ def _terapkan_snapshot_ke_state(target: dict) -> None:
 
 
 def _simpan_workspace_ke_disk() -> None:
-    """Menyimpan daftar histori & status sesi aktif ke workspace.json tanpa menyertakan API key."""
+    """Menyimpan daftar histori, preferensi tema, & status sesi aktif ke workspace.json tanpa API key."""
     try:
         folder = _folder_workspace()
         data_simpan = {
@@ -494,6 +495,7 @@ def _simpan_workspace_ke_disk() -> None:
             "sesi_counter": int(st.session_state.get("sesi_counter", 1)),
             "sumber_counter": int(st.session_state.get("sumber_counter", 0)),
             "kuis_id": int(st.session_state.get("kuis_id", 0)),
+            "preferensi_tema_ui": str(st.session_state.get("preferensi_tema_ui", "System")),
             "daftar_sesi": deepcopy(st.session_state.get("daftar_sesi", [])),
             "sesi_aktif": _bangun_snapshot_sesi_aktif() if _sesi_aktif_punya_isi() else None,
         }
@@ -523,6 +525,9 @@ def _muat_workspace_dari_disk() -> bool:
         )
         st.session_state["sumber_counter"] = int(data.get("sumber_counter", 0))
         st.session_state["kuis_id"] = int(data.get("kuis_id", 0))
+        tema_tersimpan = str(data.get("preferensi_tema_ui", "System"))
+        if tema_tersimpan in {"System", "Light", "Dark"}:
+            st.session_state["preferensi_tema_ui"] = tema_tersimpan
 
         sesi_aktif = data.get("sesi_aktif")
         if isinstance(sesi_aktif, dict) and sesi_aktif:
@@ -532,6 +537,62 @@ def _muat_workspace_dari_disk() -> bool:
         return True
     except Exception:
         return False
+
+
+def _format_angka_id(angka: int) -> str:
+    """Memformat bilangan bulat sesuai kaidah titik ribuan Bahasa Indonesia."""
+    return f"{int(angka):,}".replace(",", ".")
+
+
+def _apakah_tema_gelap() -> bool:
+    """Menentukan apakah antarmuka sedang memakai tema gelap berdasarkan pilihan atau tema aktif."""
+    pref = st.session_state.get("preferensi_tema_ui", "System")
+    if pref == "Dark":
+        return True
+    if pref == "Light":
+        return False
+    try:
+        return getattr(st.context.theme, "type", "light") == "dark"
+    except Exception:
+        return False
+
+
+def _pilih_jalur_logo(is_dark: bool) -> Path:
+    """Mengembalikan jalur file logo yang sesuai kontras mode gelap atau terang."""
+    if is_dark and LOGO_DARK_PATH.exists():
+        return LOGO_DARK_PATH
+    return LOGO_PATH
+
+
+def _minta_ganti_tema(mode_baru: str) -> None:
+    """Menyimpan pilihan tema (System/Light/Dark) lalu memicu penerapan ke browser."""
+    if mode_baru not in {"System", "Light", "Dark"}:
+        return
+    st.session_state["preferensi_tema_ui"] = mode_baru
+    st.session_state["_terapkan_tema_js"] = mode_baru
+    _simpan_workspace_ke_disk()
+
+
+def _terapkan_pergantian_tema_jika_diminta() -> None:
+    """Menerapkan tema pilihan pengguna ke penyimpanan tema asli Streamlit di browser."""
+    mode_baru = st.session_state.pop("_terapkan_tema_js", None)
+    if mode_baru not in {"System", "Light", "Dark"}:
+        return
+    val_json = json.dumps(mode_baru)
+    st.html(
+        f"""
+        <script>
+        (function() {{
+            try {{
+                var kunci = "stActiveTheme-" + window.location.pathname + "-v2";
+                window.localStorage.setItem(kunci, {repr(val_json)});
+                window.location.reload();
+            }} catch (e) {{}}
+        }})();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
 
 
 def _sinkronkan_media_untuk_ringkasan_aktif(suara_pilihan: str | None = None) -> None:
@@ -606,6 +667,7 @@ def inisialisasi_session_state() -> None:
         # Identitas workspace terisolasi per browser
         "workspace_sid": None,
         "_workspace_sudah_dimuat": False,
+        "preferensi_tema_ui": "System",
         # Konfigurasi AI (diatur melalui tombol Penyedia & Model)
         "provider_aktif": provider_awal,
         "model_aktif": model_awal,
@@ -671,7 +733,7 @@ def tambah_sumber_ke_sesi(judul: str, tipe: str, teks: str, meta: str) -> bool:
     sumber_id = f"src_{st.session_state['sumber_counter']}"
     judul_rapi = re.sub(r"\s+", " ", (judul or "Sumber belajar")).strip()
     if len(judul_rapi) > 48:
-        judul_rapi = judul_rapi[:45] + "..."
+        judul_rapi = judul_rapi[:45] + "…"
 
     daftar.append(
         {
@@ -713,7 +775,7 @@ def _buat_judul_sesi(
     kandidat = re.sub(r"\s+", " ", kandidat).strip()
     if not kandidat:
         return fallback_judul
-    return kandidat[:28] + "..." if len(kandidat) > 28 else kandidat
+    return kandidat[:28] + "…" if len(kandidat) > 28 else kandidat
 
 
 def simpan_sesi_aktif_ke_histori() -> None:
@@ -762,6 +824,9 @@ def _bersihkan_area_kerja_aktif() -> None:
     st.session_state["kuis_pengaturan"] = {}
     st.session_state["kuis_cache"] = {}
     st.session_state["riwayat_konsep"] = []
+    st.session_state["konfirmasi_kosongkan_sumber"] = False
+    st.session_state["konfirmasi_hapus_konsep"] = False
+    st.session_state["konfirmasi_hapus_semua"] = False
 
 
 def mulai_sesi_baru() -> None:
@@ -3123,42 +3188,144 @@ def bersihkan_dan_parse_json_kuis(teks_mentah: str) -> tuple[list[dict] | None, 
 
 
 # ==============================================================================
-# GAYA SIDEBAR AUTO-HOVER, PANEL KANAN, & DIALOG (PENGATURAN + TAMBAH SUMBER)
+# GAYA ANTARMUKA TERPADU (TERANG & GELAP, MIKRO-INTERAKSI, AKSESIBILITAS)
 # ==============================================================================
-def terapkan_gaya_sidebar_hover() -> None:
+def terapkan_gaya_antarmuka(is_dark: bool) -> None:
     """
-    Membuat sidebar di desktop terlipat rapi menjadi strip tipis di sisi kiri lalu terbuka
-    saat kursor mendekat, serta menata panel sumber kanan dan tombol berbentuk pil.
+    Menerapkan token tema adaptif terang/gelap, sidebar auto-hover desktop, mikro-interaksi halus,
+    ring fokus aksesibel, angka tabular, dan dukungan prefers-reduced-motion.
     """
-    st.html(
+    skema = "dark" if is_dark else "light"
+    if is_dark:
+        var_css = """
+        --sb-surface: #131C2E;
+        --sb-card: #0F172A;
+        --sb-border: #1E293B;
+        --sb-text: #F1F5F9;
+        --sb-primary: #2563EB;
+        --sb-primary-soft: #172554;
+        --sb-primary-ink: #60A5FA;
+        --sb-shadow-edge: 2px 0 12px rgba(2, 6, 23, 0.38);
+        --sb-shadow-open: 12px 0 32px rgba(2, 6, 23, 0.56);
         """
-        <style>
-        /* Tombol berbentuk pil di sidebar kiri dan panel sumber kanan */
-        .st-key-btn_percakapan_baru button,
-        .st-key-btn_tambah_sumber button {
-            border-radius: 999px !important;
-            font-weight: 600 !important;
-        }
-        .st-key-btn_penyedia_model button {
-            border-radius: 999px !important;
-            background-color: #EEF2FF !important;
-            border-color: #C7D2FE !important;
-            color: #3730A3 !important;
-            font-weight: 600 !important;
-        }
-        .st-key-btn_penyedia_model button:hover {
-            background-color: #E0E7FF !important;
-            border-color: #434EE6 !important;
-        }
+    else:
+        var_css = """
+        --sb-surface: #F8FAFC;
+        --sb-card: #FFFFFF;
+        --sb-border: #E2E8F0;
+        --sb-text: #0F172A;
+        --sb-primary: #2563EB;
+        --sb-primary-soft: #EFF6FF;
+        --sb-primary-ink: #2563EB;
+        --sb-shadow-edge: 2px 0 10px rgba(15, 23, 42, 0.05);
+        --sb-shadow-open: 10px 0 28px rgba(15, 23, 42, 0.12);
+        """
 
-        /* Panel sumber kanan dengan latar lembut selaras tema */
-        .st-key-panel_sumber_kanan {
-            background-color: #F8FAFC !important;
-        }
+    st.html(
+        f"""
+        <style>
+        :root {{
+            color-scheme: {skema};
+            {var_css}
+        }}
+
+        /* Tipografi judul & pencegahan teks panjang keluar batas */
+        h1, h2, h3 {{
+            text-wrap: balance;
+        }}
+        [data-testid="stMetricValue"],
+        .st-key-panel_sumber_kanan,
+        [data-testid="stBadge"] {{
+            font-variant-numeric: tabular-nums;
+        }}
+        .st-key-panel_sumber_kanan,
+        [data-testid="stMarkdownContainer"] {{
+            overflow-wrap: anywhere;
+        }}
+
+        /* Kontrol interaktif: respons sentuhan & ring fokus keyboard yang jelas */
+        button, [role="tab"], label, summary {{
+            touch-action: manipulation;
+        }}
+        button:focus-visible,
+        [role="tab"]:focus-visible,
+        input:focus-visible,
+        textarea:focus-visible,
+        select:focus-visible,
+        a:focus-visible {{
+            outline: 2px solid var(--sb-primary) !important;
+            outline-offset: 2px !important;
+        }}
+
+        /* Satu skala radius seragam (10px) & tombol modal Penyedia & Model netral */
+        .st-key-btn_percakapan_baru button,
+        .st-key-btn_tambah_sumber button,
+        .st-key-btn_tambah_sumber_utama button,
+        .st-key-btn_penyedia_model button,
+        .st-key-btn_toggle_tema button {{
+            border-radius: 10px !important;
+            font-weight: 600 !important;
+        }}
+        .st-key-btn_penyedia_model button {{
+            background-color: var(--sb-card) !important;
+            border-color: var(--sb-border) !important;
+            color: var(--sb-text) !important;
+        }}
+        .st-key-btn_penyedia_model button:hover {{
+            background-color: var(--sb-primary-soft) !important;
+            border-color: var(--sb-primary) !important;
+            color: var(--sb-primary-ink) !important;
+        }}
+
+        /* Panel sumber kanan & kartu mulai cepat adaptif terang/gelap */
+        .st-key-panel_sumber_kanan {{
+            background-color: var(--sb-surface) !important;
+            border-color: var(--sb-border) !important;
+        }}
+        .st-key-panel_sumber_kanan [data-testid="stVerticalBlockBorderWrapper"] {{
+            background-color: var(--sb-card);
+            border-color: var(--sb-border);
+        }}
+        .st-key-kartu_mulai_cepat {{
+            background-color: var(--sb-surface) !important;
+            border-color: var(--sb-border) !important;
+        }}
+
+        /* Mikro-interaksi tombol halus hanya pada perangkat pointer presisi */
+        @media (hover: hover) and (pointer: fine) {{
+            button {{
+                transition: transform 150ms cubic-bezier(0.2, 0.8, 0.2, 1),
+                            background-color 150ms ease,
+                            border-color 150ms ease,
+                            box-shadow 150ms ease !important;
+            }}
+            button:hover:not(:disabled) {{
+                transform: translateY(-1px);
+            }}
+            button:active:not(:disabled) {{
+                transform: translateY(1px) scale(0.985);
+                transition-duration: 90ms !important;
+            }}
+        }}
+
+        /* Animasi masuk halus satu kali untuk header utama */
+        @keyframes sbHeroMasuk {{
+            from {{
+                opacity: 0;
+                transform: translateY(6px);
+            }}
+            to {{
+                opacity: 1;
+                transform: translateY(0);
+            }}
+        }}
+        .st-key-hero_header_utama {{
+            animation: sbHeroMasuk 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
+        }}
 
         /* Perilaku sidebar terbuka otomatis saat kursor mendekat (khusus desktop) */
-        @media (min-width: 769px) and (hover: hover) {
-            section[data-testid="stSidebar"] {
+        @media (min-width: 769px) and (hover: hover) {{
+            section[data-testid="stSidebar"] {{
                 position: fixed !important;
                 top: 0 !important;
                 left: 0 !important;
@@ -3168,16 +3335,15 @@ def terapkan_gaya_sidebar_hover() -> None:
                 min-width: 46px !important;
                 max-width: 46px !important;
                 overflow: hidden !important;
-                border-right: 1px solid #E2E8F0 !important;
-                box-shadow: 2px 0 10px rgba(15, 23, 42, 0.04) !important;
-                transition: width 0.24s cubic-bezier(0.4, 0, 0.2, 1),
-                            min-width 0.24s cubic-bezier(0.4, 0, 0.2, 1),
-                            max-width 0.24s cubic-bezier(0.4, 0, 0.2, 1),
+                border-right: 1px solid var(--sb-border) !important;
+                box-shadow: var(--sb-shadow-edge) !important;
+                transition: width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
+                            min-width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
+                            max-width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
                             box-shadow 0.24s ease !important;
-            }
+            }}
 
-            /* Indikator strip lembut di tepi kiri agar pengguna tahu ada panel histori */
-            section[data-testid="stSidebar"]::after {
+            section[data-testid="stSidebar"]::after {{
                 content: "›";
                 position: absolute;
                 top: 50%;
@@ -3185,10 +3351,10 @@ def terapkan_gaya_sidebar_hover() -> None:
                 transform: translate(-50%, -50%);
                 width: 26px;
                 height: 52px;
-                border-radius: 999px;
-                background: #EEF2FF;
-                border: 1px solid #C7D2FE;
-                color: #434EE6;
+                border-radius: 10px;
+                background: var(--sb-primary-soft);
+                border: 1px solid var(--sb-border);
+                color: var(--sb-primary-ink);
                 font-size: 20px;
                 font-weight: 700;
                 display: flex;
@@ -3197,51 +3363,68 @@ def terapkan_gaya_sidebar_hover() -> None:
                 pointer-events: none;
                 opacity: 1;
                 transition: opacity 0.16s ease;
-            }
+            }}
 
             section[data-testid="stSidebar"]:hover,
-            section[data-testid="stSidebar"]:focus-within {
+            section[data-testid="stSidebar"]:focus-within {{
                 width: 292px !important;
                 min-width: 292px !important;
                 max-width: 292px !important;
-                box-shadow: 10px 0 30px rgba(15, 23, 42, 0.14) !important;
-            }
+                box-shadow: var(--sb-shadow-open) !important;
+            }}
 
             section[data-testid="stSidebar"]:hover::after,
-            section[data-testid="stSidebar"]:focus-within::after {
+            section[data-testid="stSidebar"]:focus-within::after {{
                 opacity: 0;
-            }
+            }}
 
-            section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {
+            section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {{
                 width: 292px !important;
                 opacity: 0;
                 pointer-events: none;
                 transition: opacity 0.18s ease;
-            }
+            }}
 
             section[data-testid="stSidebar"]:hover [data-testid="stSidebarContent"],
-            section[data-testid="stSidebar"]:focus-within [data-testid="stSidebarContent"] {
+            section[data-testid="stSidebar"]:focus-within [data-testid="stSidebarContent"] {{
                 opacity: 1;
                 pointer-events: auto;
-            }
+            }}
 
-            /* Beri ruang aman di kiri konten utama agar tidak tertutup strip 46px */
-            [data-testid="stAppViewContainer"] .stMain {
+            [data-testid="stAppViewContainer"] .stMain {{
                 padding-left: 46px !important;
-            }
-        }
+            }}
+        }}
 
-        /* Atur tinggi area riwayat berbasis tinggi layar (100vh) agar footer selalu di dasar sidebar */
-        .st-key-sidebar_histori_list {
+        /* Area daftar riwayat & footer tetap stabil di dasar sidebar */
+        .st-key-sidebar_histori_list {{
             min-height: max(180px, calc(100vh - 305px)) !important;
             max-height: max(180px, calc(100vh - 305px)) !important;
             overflow-y: auto !important;
+            overscroll-behavior: contain !important;
             padding-right: 4px !important;
-        }
-        .st-key-sidebar_footer {
+        }}
+        .st-key-sidebar_footer {{
             padding-top: 12px !important;
-            border-top: 1px solid #E2E8F0 !important;
-        }
+            border-top: 1px solid var(--sb-border) !important;
+        }}
+
+        /* Target sentuh minimal 44px pada layar ponsel */
+        @media (max-width: 640px) {{
+            button[kind="primary"],
+            button[kind="secondary"] {{
+                min-height: 44px !important;
+            }}
+        }}
+
+        /* Hormati preferensi pengurangan gerak pengguna */
+        @media (prefers-reduced-motion: reduce) {{
+            *, *::before, *::after {{
+                animation: none !important;
+                transition: none !important;
+                transform: none !important;
+            }}
+        }}
         </style>
         """
     )
@@ -3249,7 +3432,24 @@ def terapkan_gaya_sidebar_hover() -> None:
 
 @st.dialog("Pengaturan penyedia & model")
 def tampilkan_dialog_pengaturan() -> None:
-    """Menampilkan modal pengaturan penyedia AI, pilihan model, dan API key."""
+    """Menampilkan modal pengaturan tema antarmuka, penyedia AI, pilihan model, dan API key."""
+    label_ke_mode = {"Otomatis": "System", "Terang": "Light", "Gelap": "Dark"}
+    mode_ke_label = {v: k for k, v in label_ke_mode.items()}
+    tema_awal_label = mode_ke_label.get(
+        st.session_state.get("preferensi_tema_ui", "System"), "Otomatis"
+    )
+
+    tema_pilihan_label = st.segmented_control(
+        "Tampilan antarmuka",
+        options=list(label_ke_mode.keys()),
+        default=tema_awal_label,
+        selection_mode="single",
+        required=True,
+        key="ctrl_tema_dialog",
+        help="Pilih mode Terang, Gelap, atau ikuti pengaturan perangkat secara otomatis.",
+    )
+    mode_tema_baru = label_ke_mode.get(tema_pilihan_label or tema_awal_label, "System")
+
     provider_sekarang = st.session_state.get("provider_aktif", DAFTAR_PROVIDER[0])
     if provider_sekarang not in KONFIGURASI_PROVIDER:
         provider_sekarang = DAFTAR_PROVIDER[0]
@@ -3298,38 +3498,69 @@ def tampilkan_dialog_pengaturan() -> None:
 
     with st.expander("Ruang lingkup versi 1", icon=":material/info:"):
         st.markdown(
-            "- **Fokus inti:** Ringkasan terstruktur + audio TTS, kuis interaktif, dan penjelas konsep dari banyak sumber (PDF, web, YouTube, audio/video).\n"
+            "- **Fokus inti:** Ringkasan terstruktur, audio TTS, video motion grafis 30 FPS, kuis interaktif, dan penjelas konsep dari banyak sumber (PDF, web, YouTube, audio/video).\n"
             "- **Anti-halusinasi:** Jawaban bertumpu pada sumber yang kamu tambahkan.\n"
             "- **Batasan V1:** Tanpa login akun, tanpa database permanen, dan tanpa OCR PDF hasil scan."
         )
 
-    kolom_hapus, kolom_simpan = st.columns([1, 1.3], vertical_alignment="center")
-    with kolom_hapus:
-        if st.button(
-            "Hapus semua riwayat",
-            icon=":material/delete_sweep:",
-            type="tertiary",
-            width="stretch",
-            key="btn_hapus_semua_histori",
-        ):
-            st.session_state["daftar_sesi"] = []
-            mulai_sesi_baru()
-            st.rerun()
+    konfirmasi_hapus_semua = bool(st.session_state.get("konfirmasi_hapus_semua", False))
+    if konfirmasi_hapus_semua:
+        st.warning("Semua sesi riwayat & berkas media tersimpan akan dihapus. Lanjutkan?")
+        k1, k2 = st.columns(2, gap="small")
+        with k1:
+            if st.button(
+                "Ya, hapus semua",
+                icon=":material/delete_forever:",
+                type="primary",
+                width="stretch",
+                key="btn_konfirmasi_hapus_semua",
+            ):
+                st.session_state["konfirmasi_hapus_semua"] = False
+                st.session_state["daftar_sesi"] = []
+                mulai_sesi_baru()
+                _hapus_media_yatim()
+                st.rerun()
+        with k2:
+            if st.button(
+                "Batal",
+                type="secondary",
+                width="stretch",
+                key="btn_batal_hapus_semua",
+            ):
+                st.session_state["konfirmasi_hapus_semua"] = False
+                st.rerun()
+    else:
+        kolom_hapus, kolom_simpan = st.columns([1, 1.3], vertical_alignment="center")
+        with kolom_hapus:
+            if st.button(
+                "Hapus semua riwayat",
+                icon=":material/delete_sweep:",
+                type="tertiary",
+                width="stretch",
+                key="btn_hapus_semua_histori",
+            ):
+                st.session_state["konfirmasi_hapus_semua"] = True
+                st.rerun()
 
-    with kolom_simpan:
-        if st.button(
-            "Simpan pengaturan",
-            icon=":material/check:",
-            type="primary",
-            width="stretch",
-            key="btn_simpan_pengaturan",
-        ):
-            st.session_state["provider_aktif"] = provider_pilihan
-            st.session_state["model_aktif"] = model_pilihan
-            if not api_key_otomatis:
-                st.session_state["api_keys_lokal"][cfg["secret_key"]] = input_kunci_lokal.strip()
-            st.toast("Pengaturan penyedia & model disimpan.", icon=":material/check_circle:")
-            st.rerun()
+        with kolom_simpan:
+            if st.button(
+                "Simpan pengaturan",
+                icon=":material/check:",
+                type="primary",
+                width="stretch",
+                key="btn_simpan_pengaturan",
+            ):
+                tema_berubah = mode_tema_baru != st.session_state.get("preferensi_tema_ui", "System")
+                st.session_state["provider_aktif"] = provider_pilihan
+                st.session_state["model_aktif"] = model_pilihan
+                if not api_key_otomatis:
+                    st.session_state["api_keys_lokal"][cfg["secret_key"]] = input_kunci_lokal.strip()
+                if tema_berubah:
+                    _minta_ganti_tema(mode_tema_baru)
+                else:
+                    _simpan_workspace_ke_disk()
+                st.toast("Pengaturan disimpan.", icon=":material/check_circle:")
+                st.rerun()
 
 
 @st.dialog("Tambahkan sumber belajar", width="large", icon=":material/library_add:")
@@ -3408,7 +3639,7 @@ def tampilkan_dialog_sumber() -> None:
                                 judul=berkas.name,
                                 tipe="pdf",
                                 teks=hasil_pdf["teks"],
-                                meta=f"PDF · {hasil_pdf['halaman_terbaca']} hal · {len(hasil_pdf['teks']):,} kar",
+                                meta=f"PDF · {hasil_pdf['halaman_terbaca']} hal · {_format_angka_id(len(hasil_pdf['teks']))} kar",
                             )
                             berhasil_tambah += 1
                     else:
@@ -3427,7 +3658,7 @@ def tampilkan_dialog_sumber() -> None:
                                 judul=berkas.name,
                                 tipe="file",
                                 teks=teks_berkas,
-                                meta=f"{ekstensi.upper().lstrip('.')} · {len(teks_berkas):,} kar",
+                                meta=f"{ekstensi.upper().lstrip('.')} · {_format_angka_id(len(teks_berkas))} kar",
                             )
                             berhasil_tambah += 1
 
@@ -3442,7 +3673,7 @@ def tampilkan_dialog_sumber() -> None:
         daftar_url_teks = st.text_area(
             "Masukkan tautan situs web (boleh lebih dari 1, pisahkan dengan baris baru)",
             height=120,
-            placeholder="https://id.wikipedia.org/wiki/Fotosintesis\nhttps://...",
+            placeholder="https://id.wikipedia.org/wiki/Fotosintesis\nhttps://…",
             key="input_url_sumber",
         )
         if st.button(
@@ -3457,7 +3688,7 @@ def tampilkan_dialog_sumber() -> None:
                 st.warning("Masukkan minimal satu alamat URL halaman web.")
             else:
                 berhasil_web = 0
-                with st.spinner("Sedang mengambil teks dari situs web..."):
+                with st.spinner("Mengambil teks dari situs web…"):
                     for tautan in daftar_url:
                         if len(st.session_state.get("daftar_sumber", [])) >= MAX_SUMBER:
                             st.warning(f"Batas maksimal {MAX_SUMBER} sumber tercapai.")
@@ -3473,7 +3704,7 @@ def tampilkan_dialog_sumber() -> None:
                                 judul=hasil_web["judul"] or domain,
                                 tipe="web",
                                 teks=hasil_web["teks"],
-                                meta=f"Web ({domain}) · {len(hasil_web['teks']):,} kar",
+                                meta=f"Web ({domain}) · {_format_angka_id(len(hasil_web['teks']))} kar",
                             )
                             berhasil_web += 1
 
@@ -3484,83 +3715,85 @@ def tampilkan_dialog_sumber() -> None:
 
     # Mode 3: Sumber Audio & Video (link YouTube atau file audio/video singkat)
     elif "Audio & Video" in mode_aktif:
-        st.markdown("**:material/smart_display: Dari tautan video YouTube (gratis & cepat)**")
-        url_yt = st.text_input(
-            "Masukkan link YouTube yang memiliki subtitle/CC",
-            placeholder="https://www.youtube.com/watch?v=... atau https://youtu.be/...",
-            key="input_youtube_sumber",
-        )
-        if st.button(
-            "Ambil transkrip video YouTube",
-            icon=":material/subtitles:",
-            type="primary",
-            width="stretch",
-            key="btn_proses_yt_sumber",
-        ):
-            if not url_yt.strip():
-                st.warning("Tempel tautan video YouTube terlebih dahulu.")
-            else:
-                with st.spinner("Mengambil transkrip video YouTube..."):
-                    hasil_yt = ambil_transkrip_youtube(url_yt)
-                if hasil_yt["error"]:
-                    st.error(hasil_yt["error"])
+        with st.container(border=True):
+            st.markdown("**:material/smart_display: Dari tautan video YouTube (gratis & cepat)**")
+            url_yt = st.text_input(
+                "Masukkan tautan YouTube yang memiliki subtitle/CC",
+                placeholder="https://www.youtube.com/watch?v=… atau https://youtu.be/…",
+                key="input_youtube_sumber",
+            )
+            if st.button(
+                "Ambil transkrip video YouTube",
+                icon=":material/subtitles:",
+                type="primary",
+                width="stretch",
+                key="btn_proses_yt_sumber",
+            ):
+                if not url_yt.strip():
+                    st.warning("Tempel tautan video YouTube terlebih dahulu.")
                 else:
-                    tambah_sumber_ke_sesi(
-                        judul=hasil_yt["judul"],
-                        tipe="video",
-                        teks=hasil_yt["teks"],
-                        meta=f"YouTube · {len(hasil_yt['teks']):,} kar",
-                    )
-                    simpan_sesi_aktif_ke_histori()
-                    st.toast("Transkrip YouTube berhasil ditambahkan ke sumber!", icon=":material/check_circle:")
-                    st.rerun()
+                    with st.spinner("Mengambil transkrip video YouTube…"):
+                        hasil_yt = ambil_transkrip_youtube(url_yt)
+                    if hasil_yt["error"]:
+                        st.error(hasil_yt["error"])
+                    else:
+                        tambah_sumber_ke_sesi(
+                            judul=hasil_yt["judul"],
+                            tipe="video",
+                            teks=hasil_yt["teks"],
+                            meta=f"YouTube · {_format_angka_id(len(hasil_yt['teks']))} kar",
+                        )
+                        simpan_sesi_aktif_ke_histori()
+                        st.toast("Transkrip YouTube berhasil ditambahkan ke sumber!", icon=":material/check_circle:")
+                        st.rerun()
 
-        st.divider()
-        st.markdown("**:material/graphic_eq: Atau unggah file Audio / Video singkat (maks. 12 MB)**")
-        st.caption(
-            "Audio/video akan dirangkum AI menjadi catatan teks agar bisa diringkas, dibuat kuis, dan ditanyakan."
-        )
-        file_media = st.file_uploader(
-            "Pilih file audio (.mp3, .wav, .m4a, .ogg) atau video (.mp4, .webm, .mov)",
-            type=["mp3", "wav", "m4a", "ogg", "mp4", "webm", "mov"],
-            key=f"dialog_media_uploader_{st.session_state.get('dialog_uploader_versi', 0)}",
-        )
-        if st.button(
-            "Proses & ringkas media ke sumber",
-            icon=":material/auto_awesome:",
-            type="secondary",
-            width="stretch",
-            key="btn_proses_media_sumber",
-        ):
-            if file_media is None:
-                st.warning("Pilih file audio atau video terlebih dahulu.")
-            else:
-                ekstensi = Path(file_media.name).suffix.lower().lstrip(".")
-                jenis = "audio" if ekstensi in {"mp3", "wav", "m4a", "ogg"} else "video"
-                api_key_aktif, provider_aktif, _ = ambil_konfigurasi_ai_aktif()
-                file_media.seek(0)
-                isi_bytes = file_media.read()
-                with st.spinner(f"AI sedang menganalisis {jenis} `{file_media.name}`..."):
-                    sukses_m, hasil_m = proses_media_dengan_ai(
-                        nama_file=file_media.name,
-                        data_bytes=isi_bytes,
-                        jenis_media=jenis,
-                        api_key=api_key_aktif,
-                        provider_name=provider_aktif,
-                    )
-                if not sukses_m:
-                    st.error(hasil_m)
+        st.space("small")
+        with st.container(border=True):
+            st.markdown("**:material/graphic_eq: Atau unggah file Audio / Video singkat (maks. 12 MB)**")
+            st.caption(
+                "Audio/video akan dirangkum AI menjadi catatan teks agar bisa diringkas, dibuat kuis, dan ditanyakan."
+            )
+            file_media = st.file_uploader(
+                "Pilih file audio (.mp3, .wav, .m4a, .ogg) atau video (.mp4, .webm, .mov)",
+                type=["mp3", "wav", "m4a", "ogg", "mp4", "webm", "mov"],
+                key=f"dialog_media_uploader_{st.session_state.get('dialog_uploader_versi', 0)}",
+            )
+            if st.button(
+                "Proses & ringkas media ke sumber",
+                icon=":material/auto_awesome:",
+                type="secondary",
+                width="stretch",
+                key="btn_proses_media_sumber",
+            ):
+                if file_media is None:
+                    st.warning("Pilih file audio atau video terlebih dahulu.")
                 else:
-                    tambah_sumber_ke_sesi(
-                        judul=file_media.name,
-                        tipe=jenis,
-                        teks=hasil_m,
-                        meta=f"{jenis.capitalize()} AI · {len(hasil_m):,} kar",
-                    )
-                    st.session_state["dialog_uploader_versi"] += 1
-                    simpan_sesi_aktif_ke_histori()
-                    st.toast(f"Sumber {jenis} berhasil ditambahkan!", icon=":material/check_circle:")
-                    st.rerun()
+                    ekstensi = Path(file_media.name).suffix.lower().lstrip(".")
+                    jenis = "audio" if ekstensi in {"mp3", "wav", "m4a", "ogg"} else "video"
+                    api_key_aktif, provider_aktif, _ = ambil_konfigurasi_ai_aktif()
+                    file_media.seek(0)
+                    isi_bytes = file_media.read()
+                    with st.spinner(f"AI sedang menganalisis {jenis} `{file_media.name}`…"):
+                        sukses_m, hasil_m = proses_media_dengan_ai(
+                            nama_file=file_media.name,
+                            data_bytes=isi_bytes,
+                            jenis_media=jenis,
+                            api_key=api_key_aktif,
+                            provider_name=provider_aktif,
+                        )
+                    if not sukses_m:
+                        st.error(hasil_m)
+                    else:
+                        tambah_sumber_ke_sesi(
+                            judul=file_media.name,
+                            tipe=jenis,
+                            teks=hasil_m,
+                            meta=f"{jenis.capitalize()} AI · {_format_angka_id(len(hasil_m))} kar",
+                        )
+                        st.session_state["dialog_uploader_versi"] += 1
+                        simpan_sesi_aktif_ke_histori()
+                        st.toast(f"Sumber {jenis} berhasil ditambahkan!", icon=":material/check_circle:")
+                        st.rerun()
 
     # Mode 4: Teks yang disalin langsung
     else:
@@ -3572,7 +3805,7 @@ def tampilkan_dialog_sumber() -> None:
         isi_catatan = st.text_area(
             "Tempel teks catatan atau materi",
             height=165,
-            placeholder="Tempel ringkasan bab buku, materi dosen, atau catatan belajar kamu di sini...",
+            placeholder="Tempel ringkasan bab buku, materi dosen, atau catatan belajar kamu di sini…",
             key="input_isi_teks_sumber",
         )
         if st.button(
@@ -3593,7 +3826,7 @@ def tampilkan_dialog_sumber() -> None:
                     judul=judul_jadi,
                     tipe="teks",
                     teks=isi_bersih,
-                    meta=f"Teks · {len(isi_bersih):,} kar",
+                    meta=f"Teks · {_format_angka_id(len(isi_bersih))} kar",
                 )
                 simpan_sesi_aktif_ke_histori()
                 st.toast("Catatan teks berhasil ditambahkan ke sumber.", icon=":material/check_circle:")
@@ -3608,16 +3841,18 @@ def tampilkan_dialog_sumber() -> None:
 # ==============================================================================
 # KOMPONEN ANTARMUKA PENGGUNA (3 PANEL: HISTORI KIRI · KERJA TENGAH · SUMBER KANAN)
 # ==============================================================================
-def render_sidebar() -> tuple[str, str, str]:
+def render_sidebar(is_dark: bool) -> tuple[str, str, str]:
     """
     Menampilkan panel kiri auto-hover berisi tombol Percakapan baru, daftar riwayat sesi,
     dan tombol Penyedia & Model di bagian bawah.
     """
-    terapkan_gaya_sidebar_hover()
+    terapkan_gaya_antarmuka(is_dark)
+    _terapkan_pergantian_tema_jika_diminta()
 
-    if LOGO_PATH.exists():
+    logo_aktif = _pilih_jalur_logo(is_dark)
+    if logo_aktif.exists():
         st.logo(
-            str(LOGO_PATH),
+            str(logo_aktif),
             size="large",
             icon_image=str(ICON_PATH) if ICON_PATH.exists() else None,
         )
@@ -3692,32 +3927,57 @@ def render_sidebar() -> tuple[str, str, str]:
                 width="stretch",
                 key="btn_penyedia_model",
             ):
+                st.session_state["konfirmasi_hapus_semua"] = False
                 tampilkan_dialog_pengaturan()
 
     return api_key_aktif, provider_aktif, model_aktif
 
 
-def render_hero_header() -> None:
-    """Menampilkan banner header utama beserta logo StudyBuddy AI dan lencana ringkas."""
-    with st.container():
-        if LOGO_PATH.exists():
-            st.image(str(LOGO_PATH), width=275, alt="Logo StudyBuddy AI")
-        else:
-            st.title("StudyBuddy AI", icon=":material/school:")
+def render_hero_header(
+    is_dark: bool, jumlah_sumber_aktif: int, panjang_karakter: int
+) -> None:
+    """Menampilkan header utama lengkap dengan logo adaptif tema, status ringkas, & tombol Mode Terang/Gelap."""
+    with st.container(key="hero_header_utama"):
+        with st.container(
+            horizontal=True,
+            horizontal_alignment="distribute",
+            vertical_alignment="center",
+        ):
+            logo_aktif = _pilih_jalur_logo(is_dark)
+            if logo_aktif.exists():
+                st.image(str(logo_aktif), width=235, alt="Logo StudyBuddy AI")
+            else:
+                st.title("StudyBuddy AI", icon=":material/school:")
 
-        st.markdown(
-            "Ubah cara belajarmu dari **membaca pasif** menjadi **latihan aktif** "
-            "dari banyak sumber belajar sekaligus."
+            with st.container(horizontal=True, vertical_alignment="center"):
+                if jumlah_sumber_aktif > 0:
+                    st.badge(
+                        f"{jumlah_sumber_aktif} sumber aktif · {_format_angka_id(panjang_karakter)} kar",
+                        icon=":material/check_circle:",
+                        color="green",
+                    )
+                else:
+                    st.badge("Belum ada sumber aktif", icon=":material/folder_open:", color="gray")
+
+                if st.button(
+                    "Mode terang" if is_dark else "Mode gelap",
+                    icon=":material/light_mode:" if is_dark else ":material/dark_mode:",
+                    type="secondary",
+                    key="btn_toggle_tema",
+                    help="Ganti antara tema terang dan tema gelap",
+                ):
+                    _minta_ganti_tema("Light" if is_dark else "Dark")
+                    st.rerun()
+
+        st.caption(
+            "Asisten belajar berbasis sumbermu sendiri — ringkasan terstruktur, narasi audio, "
+            "video motion grafis 30 FPS, kuis latihan, dan penjelas konsep."
         )
-        with st.container(horizontal=True):
-            st.badge("Multi-sumber (PDF · Web · Audio/Video)", icon=":material/verified:", color="primary")
-            st.badge("Ringkasan · Kuis · Konsep", icon=":material/auto_awesome:", color="green")
-            st.badge("100% tier gratis", icon=":material/bolt:", color="blue")
 
 
 def render_panel_sumber_kanan() -> None:
     """
-    Merender panel kanan (seperti GAMBAR1.jpg) yang menampilkan daftar sumber aktif
+    Merender panel kanan yang menampilkan daftar sumber aktif
     beserta tombol Tambahkan sumber untuk membuka modal multi-sumber.
     """
     daftar_sumber = st.session_state.get("daftar_sumber", [])
@@ -3750,8 +4010,8 @@ def render_panel_sumber_kanan() -> None:
         if not daftar_sumber:
             with st.container(border=True):
                 st.caption(
-                    "Belum ada sumber materi. Klik tombol **Tambahkan sumber** di bawah "
-                    "untuk menambah file PDF, tautan situs web, atau teks catatan."
+                    "Belum ada sumber materi. Klik **Tambahkan sumber** di bawah "
+                    "untuk mengunggah PDF, tautan web/YouTube, atau catatan teks."
                 )
         else:
             for sumber in daftar_sumber:
@@ -3794,22 +4054,39 @@ def render_panel_sumber_kanan() -> None:
             tampilkan_dialog_sumber()
 
         st.progress(min(jumlah_total / MAX_SUMBER, 1.0))
-        with st.container(
-            horizontal=True,
-            horizontal_alignment="distribute",
-            vertical_alignment="center",
-        ):
-            st.caption(f"Kapasitas {jumlah_total}/{MAX_SUMBER} sumber")
-            if jumlah_total > 0:
-                if st.button(
-                    "Kosongkan",
-                    type="tertiary",
-                    key="btn_kosongkan_sumber",
-                ):
-                    for s in list(daftar_sumber):
-                        hapus_sumber(s["id"])
-                    simpan_sesi_aktif_ke_histori()
-                    st.rerun()
+        konfirmasi_kosongkan = bool(st.session_state.get("konfirmasi_kosongkan_sumber", False))
+        if jumlah_total > 0 and konfirmasi_kosongkan:
+            with st.container(
+                horizontal=True,
+                horizontal_alignment="distribute",
+                vertical_alignment="center",
+            ):
+                st.caption("Hapus semua sumber?")
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    if st.button("Ya", type="primary", key="btn_ya_kosongkan_sumber"):
+                        st.session_state["konfirmasi_kosongkan_sumber"] = False
+                        for s in list(daftar_sumber):
+                            hapus_sumber(s["id"])
+                        simpan_sesi_aktif_ke_histori()
+                        st.rerun()
+                    if st.button("Batal", type="tertiary", key="btn_batal_kosongkan_sumber"):
+                        st.session_state["konfirmasi_kosongkan_sumber"] = False
+                        st.rerun()
+        else:
+            with st.container(
+                horizontal=True,
+                horizontal_alignment="distribute",
+                vertical_alignment="center",
+            ):
+                st.caption(f"Kapasitas {jumlah_total}/{MAX_SUMBER} sumber")
+                if jumlah_total > 0:
+                    if st.button(
+                        "Kosongkan",
+                        type="tertiary",
+                        key="btn_kosongkan_sumber",
+                    ):
+                        st.session_state["konfirmasi_kosongkan_sumber"] = True
+                        st.rerun()
 
 
 def _jalankan_audio_ringkasan(
@@ -3844,7 +4121,7 @@ def _jalankan_audio_ringkasan(
     sb_cache = st.session_state.get("storyboard_cache", {})
     sb_simpan = None if paksa_ulang else (sb_cache.get(r_hash) or st.session_state.get("ringkasan_storyboard"))
 
-    with st.spinner(f"Menyusun naskah & suara voice over ({suara_aktif})..."):
+    with st.spinner(f"Menyusun naskah & suara voice over ({suara_aktif})…"):
         if sb_simpan and sb_simpan.get("scenes"):
             scenes_vo = sb_simpan["scenes"]
             pakai_ai_vo = bool(sb_simpan.get("pakai_ai", False))
@@ -3935,9 +4212,9 @@ def _jalankan_video_ringkasan(
                 durasi_scene_tersedia = entri_a.get("durasi_scene")
 
     pesan_proses = (
-        "Merender video motion grafis 30 FPS dari voice over yang sudah dibuat..."
+        "Merender video motion grafis 30 FPS dari voice over yang sudah dibuat…"
         if vo_tersedia
-        else f"Menyusun naskah AI, voice over, & video 30 FPS ({suara_aktif})..."
+        else f"Menyusun naskah AI, voice over, & video 30 FPS ({suara_aktif})…"
     )
     with st.spinner(pesan_proses):
         (
@@ -4091,7 +4368,7 @@ MATERI BELAJAR:
 {materi}
 \"\"\"
 """
-                with st.spinner("Sedang merangkum seluruh sumber aktif..."):
+                with st.spinner("Merangkum seluruh sumber aktif…"):
                     sukses, hasil = panggil_ai(
                         prompt=prompt,
                         api_key=api_key,
@@ -4245,7 +4522,11 @@ MATERI BELAJAR:
                             key="btn_unduh_mp3",
                             width="content",
                         )
-                st.audio(st.session_state["ringkasan_audio_bytes"], format="audio/mp3")
+                st.audio(
+                    st.session_state["ringkasan_audio_bytes"],
+                    format="audio/mp3",
+                    alt="Narasi audio ringkasan materi",
+                )
 
             if st.session_state.get("ringkasan_video_bytes"):
                 with st.container(
@@ -4282,7 +4563,11 @@ MATERI BELAJAR:
                             key="btn_unduh_mp4",
                             width="content",
                         )
-                st.video(st.session_state["ringkasan_video_bytes"], format="video/mp4")
+                st.video(
+                    st.session_state["ringkasan_video_bytes"],
+                    format="video/mp4",
+                    alt="Video motion grafis ringkasan materi",
+                )
 
             st.markdown(teks_ringkasan_aktif)
 
@@ -4389,7 +4674,7 @@ MATERI BELAJAR:
 {materi}
 \"\"\"
 """
-                with st.spinner(f"Sedang menyusun {jumlah_soal} soal kuis ({level_aktif})..."):
+                with st.spinner(f"Menyusun {jumlah_soal} soal kuis ({level_aktif})…"):
                     sukses, hasil = panggil_ai(
                         prompt=prompt,
                         api_key=api_key,
@@ -4577,7 +4862,7 @@ MATERI BELAJAR:
                     else:
                         st.badge("Kurang tepat", icon=":material/cancel:", color="red")
 
-                st.write(soal["pertanyaan"])
+                st.markdown(soal["pertanyaan"])
                 teks_kamu = (
                     f"{pilihan_kamu}. {soal['pilihan'][pilihan_kamu]}"
                     if pilihan_kamu in soal["pilihan"]
@@ -4712,7 +4997,7 @@ Format jawaban yang rapi:
 2. **Penjelasan ({gaya_pakai})**
 3. **Ringkasan Pengingat (1 poin kunci agar mudah dihafal)**
 """
-                with st.spinner("Sedang menyiapkan penjelasan..."):
+                with st.spinner("Menyiapkan penjelasan konsep…"):
                     sukses, hasil = panggil_ai(
                         prompt=prompt,
                         api_key=api_key,
@@ -4746,21 +5031,33 @@ Format jawaban yang rapi:
     riwayat = st.session_state.get("riwayat_konsep", [])
     if riwayat:
         st.space("small")
+        konfirmasi_hapus_konsep = bool(st.session_state.get("konfirmasi_hapus_konsep", False))
         with st.container(
             horizontal=True,
             horizontal_alignment="distribute",
             vertical_alignment="center",
         ):
             st.subheader(f"Riwayat tanya-jawab sesi ini ({len(riwayat)})", icon=":material/forum:")
-            if st.button(
-                "Hapus riwayat",
-                icon=":material/delete:",
-                type="tertiary",
-                key="btn_hapus_riwayat",
-            ):
-                st.session_state["riwayat_konsep"] = []
-                simpan_sesi_aktif_ke_histori()
-                st.rerun()
+            if konfirmasi_hapus_konsep:
+                with st.container(horizontal=True, vertical_alignment="center"):
+                    st.caption("Hapus semua tanya-jawab?")
+                    if st.button("Ya, hapus", type="primary", key="btn_ya_hapus_riwayat"):
+                        st.session_state["konfirmasi_hapus_konsep"] = False
+                        st.session_state["riwayat_konsep"] = []
+                        simpan_sesi_aktif_ke_histori()
+                        st.rerun()
+                    if st.button("Batal", type="tertiary", key="btn_batal_hapus_riwayat"):
+                        st.session_state["konfirmasi_hapus_konsep"] = False
+                        st.rerun()
+            else:
+                if st.button(
+                    "Hapus riwayat",
+                    icon=":material/delete:",
+                    type="tertiary",
+                    key="btn_hapus_riwayat",
+                ):
+                    st.session_state["konfirmasi_hapus_konsep"] = True
+                    st.rerun()
 
         for indeks, item in enumerate(riwayat):
             label_konteks = "Konteks sumber" if item["pakai_konteks"] else "Pengetahuan umum"
@@ -4799,9 +5096,10 @@ Format jawaban yang rapi:
 def main() -> None:
     """Titik masuk utama aplikasi StudyBuddy AI."""
     inisialisasi_session_state()
+    is_dark = _apakah_tema_gelap()
 
     # Panel kiri (auto-hover): histori percakapan & pengaturan penyedia/model
-    api_key, provider_terpilih, model_terpilih = render_sidebar()
+    api_key, provider_terpilih, model_terpilih = render_sidebar(is_dark)
 
     # Area tengah (belajar) & panel kanan (daftar banyak sumber)
     kolom_utama, kolom_sumber = st.columns([2.55, 1], gap="large")
@@ -4812,25 +5110,32 @@ def main() -> None:
     materi_aktif, terpotong, panjang_asli, jumlah_sumber_aktif = gabungkan_materi_aktif()
 
     with kolom_utama:
-        render_hero_header()
+        render_hero_header(is_dark, jumlah_sumber_aktif, len(materi_aktif))
 
         if jumlah_sumber_aktif == 0:
-            st.info(
-                "Tambahkan satu atau beberapa file PDF/TXT, tautan situs web, atau catatan teks "
-                "melalui tombol **Tambahkan sumber** di panel kanan.",
-                icon=":material/arrow_forward:",
-            )
+            with st.container(border=True, key="kartu_mulai_cepat"):
+                with st.container(
+                    horizontal=True,
+                    horizontal_alignment="distribute",
+                    vertical_alignment="center",
+                ):
+                    st.markdown(
+                        "**Mulai dari materi belajarmu.** Unggah PDF, tempel tautan web/YouTube, "
+                        "atau masukkan catatan teks."
+                    )
+                    if st.button(
+                        "Tambahkan sumber",
+                        icon=":material/add:",
+                        type="primary",
+                        key="btn_tambah_sumber_utama",
+                    ):
+                        tampilkan_dialog_sumber()
         elif terpotong:
             st.warning(
-                f"Gabungan {jumlah_sumber_aktif} sumber aktif cukup panjang ({panjang_asli:,} karakter). "
-                f"Demi kestabilan batas token gratis, sistem memotong aman hingga {len(materi_aktif):,} karakter.",
+                f"Gabungan {jumlah_sumber_aktif} sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
+                f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
                 title="Pemotongan teks aman aktif",
                 icon=":material/content_cut:",
-            )
-        else:
-            st.caption(
-                f":material/check_circle: **{jumlah_sumber_aktif} sumber aktif** siap diproses "
-                f"({len(materi_aktif):,} karakter)."
             )
 
         tab1, tab2, tab3 = st.tabs(
