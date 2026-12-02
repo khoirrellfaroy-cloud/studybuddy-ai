@@ -3192,33 +3192,53 @@ def bersihkan_dan_parse_json_kuis(teks_mentah: str) -> tuple[list[dict] | None, 
 # ==============================================================================
 def terapkan_gaya_antarmuka(is_dark: bool) -> None:
     """
-    Menerapkan token tema adaptif terang/gelap, sidebar auto-hover desktop, mikro-interaksi halus,
-    ring fokus aksesibel, angka tabular, dan dukungan prefers-reduced-motion.
+    Menerapkan 17 variabel palet warna Light & Dark Theme, sidebar auto-hover desktop,
+    mikro-interaksi halus, ring fokus aksesibel, angka tabular, dan prefers-reduced-motion.
     """
     skema = "dark" if is_dark else "light"
     if is_dark:
         var_css = """
-        --sb-surface: #131C2E;
-        --sb-card: #0F172A;
-        --sb-border: #1E293B;
-        --sb-text: #F1F5F9;
-        --sb-primary: #2563EB;
-        --sb-primary-soft: #172554;
-        --sb-primary-ink: #60A5FA;
+        --bg-base: #0B1120;
+        --bg-surface: #131D31;
+        --bg-subtle: #1A2740;
+        --border-color: #263754;
+        --text-primary: #F1F5F9;
+        --text-secondary: #94A3B8;
+        --brand-primary: #4563EB;
+        --brand-primary-hover: #5A76F2;
+        --brand-secondary: #2DD4BF;
+        --brand-secondary-tint: #102C2E;
+        --ai-surface: #19244A;
+        --success-text: #34D399;
+        --success-bg: #0F2E26;
+        --warning-text: #FBBF24;
+        --warning-bg: #2D2412;
+        --error-text: #F87171;
+        --error-bg: #33171D;
         --sb-shadow-edge: 2px 0 12px rgba(2, 6, 23, 0.38);
         --sb-shadow-open: 12px 0 32px rgba(2, 6, 23, 0.56);
         """
     else:
         var_css = """
-        --sb-surface: #F8FAFC;
-        --sb-card: #FFFFFF;
-        --sb-border: #E2E8F0;
-        --sb-text: #0F172A;
-        --sb-primary: #2563EB;
-        --sb-primary-soft: #EFF6FF;
-        --sb-primary-ink: #2563EB;
-        --sb-shadow-edge: 2px 0 10px rgba(15, 23, 42, 0.05);
-        --sb-shadow-open: 10px 0 28px rgba(15, 23, 42, 0.12);
+        --bg-base: #F8FAFC;
+        --bg-surface: #FFFFFF;
+        --bg-subtle: #EEF3F8;
+        --border-color: #DCE4EE;
+        --text-primary: #132238;
+        --text-secondary: #4B5E77;
+        --brand-primary: #2E45C8;
+        --brand-primary-hover: #2336A3;
+        --brand-secondary: #0D7A75;
+        --brand-secondary-tint: #E6F5F4;
+        --ai-surface: #EBF0FF;
+        --success-text: #15803D;
+        --success-bg: #DCFCE7;
+        --warning-text: #B45309;
+        --warning-bg: #FEF3C7;
+        --error-text: #DC2626;
+        --error-bg: #FEE2E2;
+        --sb-shadow-edge: 2px 0 10px rgba(19, 34, 56, 0.06);
+        --sb-shadow-open: 10px 0 28px rgba(19, 34, 56, 0.14);
         """
 
     st.html(
@@ -3229,9 +3249,13 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
             {var_css}
         }}
 
-        /* Tipografi judul & pencegahan teks panjang keluar batas */
+        /* Tipografi, teks sekunder, & pencegahan teks panjang keluar batas */
         h1, h2, h3 {{
             text-wrap: balance;
+            color: var(--text-primary);
+        }}
+        [data-testid="stCaptionContainer"] {{
+            color: var(--text-secondary) !important;
         }}
         [data-testid="stMetricValue"],
         .st-key-panel_sumber_kanan,
@@ -3253,11 +3277,11 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
         textarea:focus-visible,
         select:focus-visible,
         a:focus-visible {{
-            outline: 2px solid var(--sb-primary) !important;
+            outline: 2px solid var(--brand-primary) !important;
             outline-offset: 2px !important;
         }}
 
-        /* Satu skala radius seragam (10px) & tombol modal Penyedia & Model netral */
+        /* Satu skala radius seragam (10px) & warna tombol utama/sekunder */
         .st-key-btn_percakapan_baru button,
         .st-key-btn_tambah_sumber button,
         .st-key-btn_tambah_sumber_utama button,
@@ -3266,29 +3290,53 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
             border-radius: 10px !important;
             font-weight: 600 !important;
         }}
+        button[kind="primary"] {{
+            background-color: var(--brand-primary) !important;
+            border-color: var(--brand-primary) !important;
+            color: #FFFFFF !important;
+        }}
+        button[kind="primary"]:hover:not(:disabled) {{
+            background-color: var(--brand-primary-hover) !important;
+            border-color: var(--brand-primary-hover) !important;
+        }}
         .st-key-btn_penyedia_model button {{
-            background-color: var(--sb-card) !important;
-            border-color: var(--sb-border) !important;
-            color: var(--sb-text) !important;
+            background-color: var(--bg-surface) !important;
+            border-color: var(--border-color) !important;
+            color: var(--text-primary) !important;
         }}
         .st-key-btn_penyedia_model button:hover {{
-            background-color: var(--sb-primary-soft) !important;
-            border-color: var(--sb-primary) !important;
-            color: var(--sb-primary-ink) !important;
+            background-color: var(--ai-surface) !important;
+            border-color: var(--brand-primary) !important;
+            color: var(--brand-primary) !important;
         }}
 
-        /* Panel sumber kanan & kartu mulai cepat adaptif terang/gelap */
+        /* Aksen sekunder pada tab aktif & progress bar */
+        button[role="tab"][aria-selected="true"] {{
+            color: var(--brand-secondary) !important;
+        }}
+        [data-testid="stTabs"] [data-baseweb="tab-highlight"] {{
+            background-color: var(--brand-secondary) !important;
+        }}
+        [data-testid="stProgress"] [role="progressbar"] > div,
+        [data-testid="stProgress"] > div > div > div > div {{
+            background-color: var(--brand-secondary) !important;
+        }}
+
+        /* Permukaan kartu, panel sumber kanan, dan boks AI/onboarding */
+        [data-testid="stVerticalBlockBorderWrapper"] {{
+            border-color: var(--border-color);
+        }}
         .st-key-panel_sumber_kanan {{
-            background-color: var(--sb-surface) !important;
-            border-color: var(--sb-border) !important;
+            background-color: var(--bg-surface) !important;
+            border-color: var(--border-color) !important;
         }}
         .st-key-panel_sumber_kanan [data-testid="stVerticalBlockBorderWrapper"] {{
-            background-color: var(--sb-card);
-            border-color: var(--sb-border);
+            background-color: var(--bg-base);
+            border-color: var(--border-color);
         }}
         .st-key-kartu_mulai_cepat {{
-            background-color: var(--sb-surface) !important;
-            border-color: var(--sb-border) !important;
+            background-color: var(--ai-surface) !important;
+            border-color: var(--border-color) !important;
         }}
 
         /* Mikro-interaksi tombol halus hanya pada perangkat pointer presisi */
@@ -3335,7 +3383,8 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
                 min-width: 46px !important;
                 max-width: 46px !important;
                 overflow: hidden !important;
-                border-right: 1px solid var(--sb-border) !important;
+                background-color: var(--bg-subtle) !important;
+                border-right: 1px solid var(--border-color) !important;
                 box-shadow: var(--sb-shadow-edge) !important;
                 transition: width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
                             min-width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
@@ -3352,9 +3401,9 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
                 width: 26px;
                 height: 52px;
                 border-radius: 10px;
-                background: var(--sb-primary-soft);
-                border: 1px solid var(--sb-border);
-                color: var(--sb-primary-ink);
+                background: var(--ai-surface);
+                border: 1px solid var(--border-color);
+                color: var(--brand-primary);
                 font-size: 20px;
                 font-weight: 700;
                 display: flex;
@@ -3406,7 +3455,7 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
         }}
         .st-key-sidebar_footer {{
             padding-top: 12px !important;
-            border-top: 1px solid var(--sb-border) !important;
+            border-top: 1px solid var(--border-color) !important;
         }}
 
         /* Target sentuh minimal 44px pada layar ponsel */
