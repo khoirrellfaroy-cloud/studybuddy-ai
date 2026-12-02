@@ -417,6 +417,7 @@ def _bangun_snapshot_sesi_aktif() -> dict:
         "ringkasan_video_info": st.session_state.get("ringkasan_video_info"),
         "ringkasan_video_suara": st.session_state.get("ringkasan_video_suara"),
         "video_cache": deepcopy(st.session_state.get("video_cache", {})),
+        "video_script_cache": deepcopy(st.session_state.get("video_script_cache", {})),
         "kuis_data": deepcopy(st.session_state.get("kuis_data")),
         "kuis_raw_fallback": st.session_state.get("kuis_raw_fallback"),
         "kuis_jawaban_user": deepcopy(st.session_state.get("kuis_jawaban_user", {})),
@@ -465,6 +466,7 @@ def _terapkan_snapshot_ke_state(target: dict) -> None:
     st.session_state["ringkasan_video_info"] = target.get("ringkasan_video_info") if video_bytes else None
     st.session_state["ringkasan_video_suara"] = target.get("ringkasan_video_suara") if video_bytes else None
     st.session_state["video_cache"] = deepcopy(target.get("video_cache", {}))
+    st.session_state["video_script_cache"] = deepcopy(target.get("video_script_cache", {}))
 
     st.session_state["kuis_data"] = deepcopy(target.get("kuis_data"))
     st.session_state["kuis_raw_fallback"] = target.get("kuis_raw_fallback")
@@ -699,6 +701,7 @@ def inisialisasi_session_state() -> None:
         "ringkasan_video_info": None,
         "ringkasan_video_suara": None,
         "video_cache": {},
+        "video_script_cache": {},
         # Tab 2: Kuis latihan interaktif (+ cache & jawaban tersimpan)
         "kuis_data": None,
         "kuis_raw_fallback": None,
@@ -816,6 +819,7 @@ def _bersihkan_area_kerja_aktif() -> None:
     st.session_state["ringkasan_video_info"] = None
     st.session_state["ringkasan_video_suara"] = None
     st.session_state["video_cache"] = {}
+    st.session_state["video_script_cache"] = {}
     st.session_state["kuis_data"] = None
     st.session_state["kuis_raw_fallback"] = None
     st.session_state["kuis_jawaban_user"] = {}
@@ -1538,6 +1542,155 @@ def buat_audio_per_scene_dan_gabung(
     return audio_bytes, None, err_msg, info_suara
 
 
+def buat_audio_sesuai_skrip_video(
+    scenes: list[dict],
+    label_suara: str,
+    ffmpeg_exe: str,
+    tmp_path: Path,
+) -> tuple[Path | None, list[float] | None, str | None, str]:
+    """
+    Menghasilkan audio voice over per-beat yang diselaraskan ke timeline master skrip video
+    (patokan durasi dari skrip, bukan TTS mentah), tanpa memotong satu suku kata pun.
+    Mengembalikan: (jalur_wav_gabung, daftar_durasi_beat_final, pesan_error, info_suara).
+    """
+    if not scenes:
+        return None, None, "Skrip video kosong.", ""
+
+    teks_scenes: list[str] = []
+    for s in scenes:
+        t = _bersihkan_teks_voiceover(s.get("narasi", ""))
+        if not t:
+            t = _bersihkan_teks_voiceover(s.get("kata_kunci_utama", "Materi belajar"))
+        teks_scenes.append(t)
+
+    seg_bytes_list: list[bytes] = []
+    info_suara = f"Suara Neural: {label_suara}"
+
+    if edge_tts is not None:
+        kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
+        loop = asyncio.new_event_loop()
+        try:
+            seg_bytes_list = loop.run_until_complete(
+                _hasilkan_semua_segmen_edge_tts(teks_scenes, kode_suara, rate="+6%")
+            )
+        except Exception:
+            seg_bytes_list = []
+        finally:
+            loop.close()
+
+    if (len(seg_bytes_list) != len(teks_scenes) or not all(seg_bytes_list)) and gTTS is not None:
+        seg_bytes_list = []
+        info_suara = "Suara cadangan (gTTS)"
+        for teks_s in teks_scenes:
+            try:
+                buf = io.BytesIO()
+                tts = gTTS(text=teks_s, lang="id", slow=False)
+                tts.write_to_fp(buf)
+                seg_bytes_list.append(buf.getvalue())
+            except Exception:
+                seg_bytes_list = []
+                break
+
+    if len(seg_bytes_list) != len(teks_scenes) or not all(seg_bytes_list):
+        return (
+            None,
+            None,
+            "Gagal membuat audio narasi skrip video. Pastikan koneksi internet aktif lalu coba lagi.",
+            "",
+        )
+
+    fit_paths: list[Path] = []
+    durasi_final: list[float] = []
+
+    for idx, (seg_bytes, scene, teks_s) in enumerate(zip(seg_bytes_list, scenes, teks_scenes)):
+        p_raw = tmp_path / f"v_raw_{idx:02d}.mp3"
+        p_fit = tmp_path / f"v_fit_{idx:02d}.wav"
+        p_raw.write_bytes(seg_bytes)
+
+        perkiraan = max(2.2, len(teks_s) / 14.5)
+        dur_asli = _ukur_durasi_audio_detik(ffmpeg_exe, p_raw, perkiraan_default=perkiraan)
+        try:
+            dur_skrip = float(scene.get("durasi_detik", 5.5))
+        except (TypeError, ValueError):
+            dur_skrip = 5.5
+        dur_skrip = max(3.6, min(10.5, dur_skrip))
+
+        if dur_asli <= dur_skrip:
+            dur_target = dur_skrip
+            af_chain = "apad"
+        else:
+            tempo = min(1.15, dur_asli / max(0.8, dur_skrip - 0.15))
+            if (dur_asli / tempo) <= dur_skrip:
+                dur_target = dur_skrip
+            else:
+                tempo = 1.15
+                dur_target = round((dur_asli / tempo) + 0.25, 3)
+            af_chain = f"atempo={tempo:.3f},apad"
+
+        res_fit = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-i",
+                str(p_raw),
+                "-af",
+                af_chain,
+                "-t",
+                f"{dur_target:.3f}",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                str(p_fit),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=20,
+        )
+        if res_fit.returncode != 0 or not p_fit.exists() or p_fit.stat().st_size == 0:
+            return None, None, "Gagal menyelaraskan segmen audio ke timeline skrip.", ""
+
+        fit_paths.append(p_fit)
+        durasi_final.append(round(dur_target, 3))
+
+    out_wav = tmp_path / "voiceover_skrip.wav"
+    if len(fit_paths) == 1:
+        out_wav.write_bytes(fit_paths[0].read_bytes())
+        return out_wav, durasi_final, None, info_suara
+
+    cmd_concat = [ffmpeg_exe, "-y"]
+    for p_f in fit_paths:
+        cmd_concat.extend(["-i", str(p_f)])
+    inputs_label = "".join(f"[{i}:a]" for i in range(len(fit_paths)))
+    cmd_concat.extend(
+        [
+            "-filter_complex",
+            f"{inputs_label}concat=n={len(fit_paths)}:v=0:a=1[aout]",
+            "-map",
+            "[aout]",
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(out_wav),
+        ]
+    )
+    res_concat = subprocess.run(
+        cmd_concat,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=30,
+    )
+    if res_concat.returncode != 0 or not out_wav.exists() or out_wav.stat().st_size == 0:
+        return None, None, "Gagal menggabungkan track audio timeline skrip.", ""
+
+    return out_wav, durasi_final, None, info_suara
+
+
 @lru_cache(maxsize=64)
 def _muat_font_slide(ukuran: int, tebal: bool = False):
     """Memuat font geometris modern (Plus Jakarta Sans) dengan cache agar 30 FPS cepat."""
@@ -1581,10 +1734,14 @@ def _bersihkan_teks_slide(teks: str) -> str:
 
 
 def _potong_kata_rapi(teks: str, maks_kar: int = 24) -> str:
-    """Memendekkan frasa tepat di batas kata tanpa meninggalkan tanda elipsis (…) yang memotong makna."""
+    """Memendekkan frasa tepat di batas kata tanpa elipsis maupun kata sambung menggantung."""
+    kata_gantung = {"di", "ke", "dari", "pada", "untuk", "yang", "dan", "atau", "dengan", "dalam", "sebagai"}
     teks_bersih = re.sub(r"\s+", " ", (teks or "")).strip(" .,;:-")
     if len(teks_bersih) <= maks_kar:
-        return teks_bersih
+        kata_akhir = teks_bersih.split()
+        while len(kata_akhir) > 1 and kata_akhir[-1].lower() in kata_gantung:
+            kata_akhir.pop()
+        return " ".join(kata_akhir).strip(" .,;:-")
 
     kata_list = teks_bersih.split()
     hasil_kata: list[str] = []
@@ -1594,6 +1751,8 @@ def _potong_kata_rapi(teks: str, maks_kar: int = 24) -> str:
             hasil_kata.append(k)
         else:
             break
+    while len(hasil_kata) > 1 and hasil_kata[-1].lower() in kata_gantung:
+        hasil_kata.pop()
     if hasil_kata:
         return " ".join(hasil_kata).strip(" .,;:-")
     return teks_bersih[:maks_kar].strip(" .,;:-")
@@ -1613,7 +1772,7 @@ def _ekstrak_kata_kunci_pendek(teks: str, maks_kata: int = 4, maks_kar: int = 24
 
     kata_henti = {
         "adalah", "merupakan", "yaitu", "yakni", "untuk", "dalam", "dengan",
-        "pada", "dari", "yang", "dan", "atau", "bahwa", "sebagai", "oleh",
+        "pada", "dari", "di", "ke", "yang", "dan", "atau", "bahwa", "sebagai", "oleh",
         "hal", "secara", "ketika", "saat", "berdasarkan", "terjadi", "sehingga",
         "ini", "itu", "menjadi", "membuat", "terhadap", "melalui", "berikut",
     }
@@ -1950,162 +2109,1487 @@ RINGKASAN MATERI:
     return scenes_fallback, False
 
 
-def _buat_latar_krem_dotgrid(lebar: int = 960, tinggi: int = 540):
-    """Membuat kanvas dasar krem terang (#FDF7EC) dengan pola dot grid halus."""
-    kanvas = Image.new("RGB", (lebar, tinggi), "#FDF7EC")
-    draw = ImageDraw.Draw(kanvas)
-    jarak = 24
-    for y in range(16, tinggi, jarak):
-        for x in range(16, lebar, jarak):
-            draw.ellipse([x - 1, y - 1, x + 1, y + 1], fill="#E3D7C3")
-    return kanvas
+IKON_PIXEL_VALID = ("book", "bolt", "brain", "leaf", "flask", "gear", "globe", "chart", "trophy", "spark")
+VISUAL_MATERI_VALID = (
+    "jantung",
+    "paru_napas",
+    "fotosintesis",
+    "otak",
+    "dna_sel",
+    "atom_kimia",
+    "tata_surya",
+    "listrik_fisika",
+    "komputer_ai",
+    "ekonomi_grafik",
+    "sejarah_peta",
+    "buku_ilmu",
+)
+PANGGUNG_HIBIT_VALID = ("stage_hook", "stage_desk", "stage_phone", "stage_versus", "stage_diagram", "stage_outro")
+AKSI_VISUAL_VALID = ("pixel_wipe", "slide_push", "cross_fade")
 
 
-def _buat_sprite_pixel_art(
+def _pilih_visual_materi_dari_teks(teks: str, teks_cadangan: str = "") -> str:
+    """Memilih ilustrasi animasi Hi-Bit Pixel yang paling cocok dengan isi materi pelajaran."""
+    aturan = [
+        ("jantung", ("jantung", "kardio", "serambi", "atrium", "bilik", "ventrikel", "aorta", "arteri", "vena", "kapiler", "nadi", "detak", "pompa darah", "peredaran darah", "sirkulasi darah", "hemoglobin")),
+        ("paru_napas", ("paru", "pernapasan", "respirasi", "alveolus", "bronkus", "trakea", "napas", "diafragma", "paru-paru")),
+        ("fotosintesis", ("fotosintesis", "klorofil", "kloroplas", "tilakoid", "stroma", "calvin", "tumbuhan", "daun", "stomata")),
+        ("dna_sel", ("dna", "rna", "gen", "genetika", "kromosom", "mitosis", "meiosis", "ribosom", "nukleus", "membran sel", "eukariotik", "prokariotik")),
+        ("otak", ("otak", "neuron", "sinapsis", "saraf", "kognitif", "memori", "refleks", "psikologi", "indra")),
+        ("atom_kimia", ("atom", "elektron", "proton", "neutron", "kimia", "molekul", "ion", "kovalen", "asam", "basa", "larutan", "reaksi kimia", "tabel periodik", "ph")),
+        ("tata_surya", ("tata surya", "planet", "orbit", "matahari", "bulan", "galaksi", "bintang", "rotasi", "revolusi", "gravitasi", "astronomi")),
+        ("listrik_fisika", ("listrik", "arus", "tegangan", "volt", "ampere", "hambatan", "ohm", "rangkaian", "magnet", "dinamo", "gelombang", "listrik statis", "energi kinetik")),
+        ("komputer_ai", ("komputer", "algoritma", "pemrograman", "coding", "python", "ai", "kecerdasan buatan", "machine learning", "neural", "database", "jaringan komputer", "cpu", "software")),
+        ("ekonomi_grafik", ("ekonomi", "inflasi", "permintaan", "penawaran", "pasar", "pdb", "saham", "investasi", "akuntansi", "laba", "statistik", "kurva", "persentase")),
+        ("sejarah_peta", ("sejarah", "kerajaan", "kolonial", "proklamasi", "kemerdekaan", "revolusi industri", "perang dunia", "peta", "benua", "geografi", "hukum", "konstitusi", "pancasila")),
+    ]
+    for sumber in ((teks or "").lower(), (teks_cadangan or "").lower()):
+        if not sumber:
+            continue
+        for nama_visual, kata_kunci in aturan:
+            if any(k in sumber for k in kata_kunci):
+                return nama_visual
+    return "buku_ilmu"
+
+
+def _pilih_ikon_pixel_dari_teks(teks: str) -> str:
+    """Memilih ikon Hi-Bit Pixel paling relevan dengan isi teks beat."""
+    low = (teks or "").lower()
+    aturan = [
+        ("leaf", ("tumbuhan", "daun", "klorofil", "fotosintesis", "sel", "ekosistem", "hayati", "biologi", "alam")),
+        ("flask", ("kimia", "reaksi", "atom", "molekul", "asam", "basa", "larutan", "zat", "oksigen", "glukosa")),
+        ("bolt", ("energi", "listrik", "cepat", "hook", "kilat", "daya", "cahaya", "foton", "tegangan")),
+        ("brain", ("otak", "kognitif", "konsep", "logika", "saraf", "belajar", "ai", "model", "algoritma")),
+        ("gear", ("mekanisme", "proses", "tahap", "sistem", "mesin", "alur", "cara kerja", "rekayasa")),
+        ("globe", ("dunia", "bumi", "sejarah", "sosial", "geografi", "internet", "negara", "lingkungan")),
+        ("chart", ("data", "grafik", "statistik", "perbandingan", "persen", "ekonomi", "rasio", "hasil")),
+        ("trophy", ("juara", "kuis", "ujian", "nilai", "sukses", "level", "target", "kesimpulan")),
+        ("spark", ("tips", "trik", "kunci", "fakta", "unik", "ajaib", "intinya")),
+    ]
+    for nama_ikon, kata_kunci in aturan:
+        if any(k in low for k in kata_kunci):
+            return nama_ikon
+    return "book"
+
+
+def _estimasikan_durasi_beat_skrip(narasi: str, min_d: float = 4.2, max_d: float = 8.5) -> float:
+    """Menghitung target durasi beat pada skrip Instagram explainer berdasarkan ritme bicara alami."""
+    jumlah_kata = len((narasi or "").split())
+    detik = max(min_d, min(max_d, round(jumlah_kata / 2.45 + 0.9, 1)))
+    return detik
+
+
+def _ringkas_kalimat_reels(teks: str, maks_kata: int = 20) -> str:
+    """Memadatkan narasi fallback agar ritme beat tetap lincah ala Instagram Reels (12-21 kata)."""
+    kalimat_pertama = re.split(r"(?<=[.!?])\s+", (teks or "").strip())[0]
+    kata = kalimat_pertama.split()
+    if len(kata) <= maks_kata:
+        return kalimat_pertama if kalimat_pertama.endswith((".", "!", "?")) else f"{kalimat_pertama}."
+    potong = " ".join(kata[:maks_kata]).rstrip(",;:-")
+    return potong if potong.endswith((".", "!", "?")) else f"{potong}."
+
+
+def _susun_skrip_video_instagram_fallback(
+    teks_markdown: str, judul_topik: str, gaya: str
+) -> list[dict]:
+    """
+    Menyusun skrip video edukasi ala Instagram Reels secara deterministik (tersembunyi dari user)
+    sebagai patokan utama durasi, panggung visual beragam, ikon bervariasi, dan narasi ringkas.
+    """
+    _, scenes_dasar = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya)
+    rotasi_panggung_tengah = ["stage_desk", "stage_phone", "stage_versus", "stage_diagram"]
+    rotasi_aksi = ["pixel_wipe", "slide_push", "cross_fade"]
+    cadangan_ikon_tengah = ["leaf", "flask", "gear", "chart", "brain", "globe", "book", "spark"]
+    tahap_panggung = {
+        "stage_hook": "HOOK",
+        "stage_desk": "KONSEP",
+        "stage_phone": "POIN",
+        "stage_versus": "PERBANDINGAN",
+        "stage_diagram": "ALUR",
+        "stage_outro": "CTA",
+    }
+
+    hasil: list[dict] = []
+    ikon_terpakai: set[str] = set()
+    total = len(scenes_dasar)
+    for idx, s in enumerate(scenes_dasar):
+        if idx == 0:
+            panggung = "stage_hook"
+        elif idx == total - 1:
+            panggung = "stage_outro"
+        else:
+            panggung = rotasi_panggung_tengah[(idx - 1) % len(rotasi_panggung_tengah)]
+
+        chips = list(s.get("daftar_chip", []))[:3]
+        if panggung == "stage_versus" and len(chips) < 2:
+            chips = [chips[0] if chips else "FAKTOR UTAMA", "DAMPAK LANGSUNG"]
+        if panggung == "stage_diagram":
+            while len(chips) < 3:
+                cadangan = ["TAHAP AWAL", "PROSES INTI", "HASIL AKHIR"]
+                chips.append(cadangan[len(chips)])
+
+        narasi_asli = s.get("narasi", "")
+        if idx == 0:
+            topik_b = _bersihkan_teks_slide(judul_topik) or "materi ini"
+            narasi = f"Stop sebentar! Biar paham {topik_b} dalam hitungan detik, yuk bedah intinya sekarang."
+        elif idx == total - 1:
+            narasi = _ringkas_kalimat_reels(narasi_asli, maks_kata=19)
+        else:
+            teks_isi = re.sub(
+                r"^(Gambaran besarnya begini\.|Biar makin kebayang, pegang poin kuncinya ini\.|"
+                r"Perhatikan juga bagian penting berikutnya\.|Sebelum ujian, kunci dulu istilah penting ini di ingatanmu\.)\s*",
+                "",
+                narasi_asli.strip(),
+            )
+            narasi = _ringkas_kalimat_reels(teks_isi, maks_kata=20)
+
+        if panggung == "stage_outro":
+            ikon = "trophy"
+        elif panggung == "stage_hook":
+            ikon = "bolt"
+        else:
+            kandidat_ikon = _pilih_ikon_pixel_dari_teks(f"{s.get('kata_kunci_utama', '')} {' '.join(chips)}")
+            if kandidat_ikon in ikon_terpakai:
+                kandidat_ikon = next(
+                    (ik for ik in cadangan_ikon_tengah if ik not in ikon_terpakai),
+                    kandidat_ikon,
+                )
+            ikon = kandidat_ikon
+            ikon_terpakai.add(ikon)
+
+        hasil.append(
+            {
+                "tahap": tahap_panggung[panggung],
+                "panggung": panggung,
+                "ikon_pixel": ikon,
+                "visual_materi": _pilih_visual_materi_dari_teks(
+                    f"{s.get('kata_kunci_utama', '')} {' '.join(chips)} {narasi}",
+                    judul_topik,
+                ),
+                "aksi_visual": rotasi_aksi[idx % len(rotasi_aksi)],
+                "durasi_detik": _estimasikan_durasi_beat_skrip(narasi, min_d=4.4, max_d=7.8),
+                "label_atas": _potong_kata_rapi(s.get("label_atas", "POIN MATERI"), maks_kar=18).upper(),
+                "kata_kunci_utama": _potong_kata_rapi(s.get("kata_kunci_utama", "KONSEP INTI"), maks_kar=22).upper(),
+                "daftar_chip": chips,
+                "narasi": narasi,
+                "pose": int(s.get("pose", idx % 4)) % 4,
+            }
+        )
+    return hasil
+
+
+def _validasi_skrip_video_instagram(teks_mentah: str, judul_topik: str = "") -> list[dict] | None:
+    """Mem-parse dan memvalidasi JSON skrip video ala Instagram agar beragam dan bebas teks tumpuk."""
+    teks = (teks_mentah or "").strip()
+    if not teks:
+        return None
+
+    teks_bersih = re.sub(r"^```(?:json)?\s*", "", teks, flags=re.IGNORECASE)
+    teks_bersih = re.sub(r"\s*```$", "", teks_bersih).strip()
+
+    data = None
+    try:
+        data = json.loads(teks_bersih)
+    except json.JSONDecodeError:
+        cocok_obj = re.search(r"\{.*\}", teks_bersih, flags=re.DOTALL)
+        cocok_arr = re.search(r"\[.*\]", teks_bersih, flags=re.DOTALL)
+        kandidat = cocok_obj.group(0) if cocok_obj else (cocok_arr.group(0) if cocok_arr else None)
+        if kandidat:
+            try:
+                data = json.loads(kandidat)
+            except json.JSONDecodeError:
+                data = None
+
+    if isinstance(data, dict):
+        daftar_raw = data.get("beats") or data.get("scenes") or data.get("skrip") or data.get("scene")
+    elif isinstance(data, list):
+        daftar_raw = data
+    else:
+        daftar_raw = None
+
+    if not isinstance(daftar_raw, list) or len(daftar_raw) < 4:
+        return None
+
+    rotasi_tengah = ["stage_desk", "stage_phone", "stage_versus", "stage_diagram"]
+    rotasi_aksi = list(AKSI_VISUAL_VALID)
+    daftar_terpotong = daftar_raw[:6]
+    total_idx = len(daftar_terpotong)
+    hasil: list[dict] = []
+
+    for idx, item in enumerate(daftar_terpotong):
+        if not isinstance(item, dict):
+            continue
+
+        panggung_raw = str(item.get("panggung", "")).strip().lower()
+        if idx == 0:
+            panggung = "stage_hook"
+        elif idx == total_idx - 1:
+            panggung = "stage_outro"
+        elif panggung_raw in {"stage_desk", "stage_phone", "stage_versus", "stage_diagram"}:
+            panggung = panggung_raw
+        else:
+            panggung = rotasi_tengah[(idx - 1) % len(rotasi_tengah)]
+
+        # Jamin tidak ada 2 beat bersebelahan memakai panggung yang sama
+        if hasil and panggung == hasil[-1]["panggung"] and panggung not in {"stage_hook", "stage_outro"}:
+            idx_cur = rotasi_tengah.index(panggung) if panggung in rotasi_tengah else 0
+            panggung = rotasi_tengah[(idx_cur + 1) % len(rotasi_tengah)]
+
+        label_atas = _potong_kata_rapi(
+            _bersihkan_teks_slide(str(item.get("label_atas", "POIN MATERI"))), maks_kar=18
+        ).upper() or "POIN MATERI"
+
+        kata_utama = _potong_kata_rapi(
+            _bersihkan_teks_slide(str(item.get("kata_kunci_utama", "KONSEP INTI"))), maks_kar=22
+        ).upper() or "KONSEP INTI"
+
+        chip_mentah = item.get("daftar_chip") or []
+        if not isinstance(chip_mentah, list):
+            chip_mentah = [str(chip_mentah)]
+        chip_bersih: list[str] = []
+        for ch in chip_mentah[:3]:
+            teks_ch = _potong_kata_rapi(_bersihkan_teks_slide(str(ch)), maks_kar=24)
+            if teks_ch:
+                chip_bersih.append(teks_ch)
+        if not chip_bersih:
+            chip_bersih = [kata_utama.title()]
+
+        if panggung == "stage_versus" and len(chip_bersih) < 2:
+            chip_bersih.append("DAMPAK & MAKNA")
+        if panggung == "stage_diagram":
+            while len(chip_bersih) < 3:
+                tahap_cad = ["AWAL PROSES", "PROSES INTI", "HASIL AKHIR"]
+                chip_bersih.append(tahap_cad[len(chip_bersih)])
+
+        narasi = _bersihkan_teks_voiceover(str(item.get("narasi", "")))
+        if len(narasi.split()) < 4:
+            narasi = f"Bagian pentingnya ada di {kata_utama.lower()}. " + ", ".join(chip_bersih) + "."
+
+        try:
+            durasi_detik = float(item.get("durasi_detik", _estimasikan_durasi_beat_skrip(narasi)))
+        except (TypeError, ValueError):
+            durasi_detik = _estimasikan_durasi_beat_skrip(narasi)
+        durasi_detik = round(max(3.8, min(9.5, durasi_detik)), 1)
+
+        ikon_raw = str(item.get("ikon_pixel", "")).strip().lower()
+        ikon_pixel = (
+            ikon_raw
+            if ikon_raw in IKON_PIXEL_VALID
+            else _pilih_ikon_pixel_dari_teks(f"{kata_utama} {' '.join(chip_bersih)} {narasi}")
+        )
+        visual_raw = str(item.get("visual_materi", "")).strip().lower()
+        visual_materi = (
+            visual_raw
+            if visual_raw in VISUAL_MATERI_VALID
+            else _pilih_visual_materi_dari_teks(f"{kata_utama} {' '.join(chip_bersih)} {narasi}", judul_topik)
+        )
+
+        aksi_raw = str(item.get("aksi_visual", "")).strip().lower()
+        aksi_visual = aksi_raw if aksi_raw in AKSI_VISUAL_VALID else rotasi_aksi[idx % len(rotasi_aksi)]
+
+        tahap_raw = str(item.get("tahap", "")).strip().upper()[:14] or (
+            "HOOK" if idx == 0 else ("CTA" if idx == total_idx - 1 else "KONSEP")
+        )
+        try:
+            pose = int(item.get("pose", idx % 4)) % 4
+        except (TypeError, ValueError):
+            pose = idx % 4
+
+        hasil.append(
+            {
+                "tahap": tahap_raw,
+                "panggung": panggung,
+                "ikon_pixel": ikon_pixel,
+                "visual_materi": visual_materi,
+                "aksi_visual": aksi_visual,
+                "durasi_detik": durasi_detik,
+                "label_atas": label_atas,
+                "kata_kunci_utama": kata_utama,
+                "daftar_chip": chip_bersih,
+                "narasi": narasi,
+                "pose": pose,
+            }
+        )
+
+    if len(hasil) < 4:
+        return None
+    hasil[0]["panggung"] = "stage_hook"
+    hasil[-1]["panggung"] = "stage_outro"
+    return hasil
+
+
+def buat_skrip_video_instagram_ai(
+    teks_markdown: str,
+    judul_topik: str,
+    gaya: str,
+    api_key: str = "",
+    provider_name: str = "",
+    model_name: str = "",
+) -> tuple[list[dict], bool]:
+    """
+    Menyusun skrip video edukasi pendek bergaya Instagram Reels terlebih dahulu (tersembunyi dari user)
+    sebagai patokan penuh timeline, visual panggung beragam, transisi, dan narasi video Hi-Bit Pixel.
+    """
+    if api_key and provider_name and model_name and teks_markdown.strip():
+        topik_bersih = _bersihkan_teks_slide(judul_topik) or "Materi Belajar"
+        prompt = f"""Kamu adalah Kreator Konten Edukasi Instagram Reels & Sutradara Animasi Hi-Bit Pixel berbahasa Indonesia.
+Tugasmu menulis SKRIP VIDEO EXPLAINER PENDEK (5 sampai 6 beat) terlebih dahulu sebelum video dianimasikan.
+Skrip ini akan menjadi PATOKAN UTAMA durasi, pergantian panggung visual, ikon pixel, transisi, dan narasi lisan.
+
+ATURAN WAJIB:
+1. ANTI-HALUSINASI: Gunakan HANYA fakta dari ringkasan materi di bawah.
+2. GAYA SKRIP INSTAGRAM EDUKASI YANG JELAS & TIDAK MEMBOSANKAN:
+   - Beat 1 ("stage_hook"): Hook pembuka 4-5 detik yang langsung bikin penasaran + sebut topik utama.
+   - Beat 2..N-1 (WAJIB BERAGAM, DILARANG 2 beat bersebelahan memakai panggung yang sama!):
+     * "stage_desk": Penjelasan konsep inti dengan gaya mentor di meja belajar.
+     * "stage_phone": Poin-poin praktis bergaya kartu notifikasi Reels.
+     * "stage_versus": Perbandingan 2 sisi, sebelum-sesudah, atau sebab-akibat (isi 2-3 chip jelas).
+     * "stage_diagram": Alur proses 3 langkah berurutan dari awal sampai hasil (WAJIB isi 3 chip!).
+   - Beat terakhir ("stage_outro"): Penutup berkesan ("LEVEL UP!") + ajakan latihan di tab Kuis.
+3. DURASI & NARASI ("durasi_detik" & "narasi"):
+   - Tulis "narasi" Indonesia lisan yang hidup, jernih, penuh penekanan seperti Reels edukasi terbaik (12-22 kata per beat, tanpa simbol Markdown).
+   - Tetapkan "durasi_detik" (angka desimal 4.0 sampai 8.5) sesuai waktu tayang ideal beat tersebut.
+4. TEKS LAYAR SUPER RINGKAS (ANTI-TUMPUK):
+   - "label_atas": maks 16 huruf HURUF BESAR.
+   - "kata_kunci_utama": 2-3 kata HURUF BESAR (maks 20 huruf).
+   - "daftar_chip": 2 sampai 3 kata kunci ringkas (maks 22 huruf per chip).
+5. IKON & ILUSTRASI MATERI ("ikon_pixel" & "visual_materi"):
+   - "ikon_pixel": pilih satu dari ["book","bolt","brain","leaf","flask","gear","globe","chart","trophy","spark"].
+   - "visual_materi": pilih ilustrasi animasi yang BENAR-BENAR menggambarkan isi materi pada beat itu (mis. jika membahas jantung/darah pilih "jantung", paru-paru "paru_napas", daun/klorofil "fotosintesis", otak/saraf "otak", sel/DNA "dna_sel", reaksi/molekul "atom_kimia", planet/orbit "tata_surya", rangkaian/energi "listrik_fisika", algoritma/AI "komputer_ai", kurva/uang "ekonomi_grafik", sejarah/peta "sejarah_peta", lainnya "buku_ilmu").
+6. TRANSISI ("aksi_visual"): pilih bergantian dari ["pixel_wipe","slide_push","cross_fade"].
+7. Kembalikan HANYA JSON valid tanpa teks tambahan.
+
+Format JSON persis:
+{{
+  "beats": [
+    {{
+      "tahap": "HOOK",
+      "panggung": "stage_hook",
+      "ikon_pixel": "bolt",
+      "visual_materi": "jantung",
+      "aksi_visual": "pixel_wipe",
+      "durasi_detik": 4.8,
+      "label_atas": "HOOK BELAJAR",
+      "kata_kunci_utama": "TOPIK UTAMA",
+      "daftar_chip": ["INTI KONSEP", "ALUR CEPAT", "SIAP PAHAM"],
+      "narasi": "Pernah mikir gimana proses ini bisa kejadian cuma dalam hitungan detik?",
+      "pose": 2
+    }}
+  ]
+}}
+
+TOPIK: {topik_bersih} (Gaya: {gaya})
+RINGKASAN MATERI:
+\"\"\"
+{teks_markdown[:5000]}
+\"\"\""""
+        sukses, hasil_raw = panggil_ai(
+            prompt=prompt,
+            api_key=api_key,
+            provider_name=provider_name,
+            model_name=model_name,
+            temperature=0.4,
+            json_mode=True,
+        )
+        if sukses:
+            beats_ai = _validasi_skrip_video_instagram(hasil_raw, topik_bersih)
+            if beats_ai:
+                return beats_ai, True
+
+    return _susun_skrip_video_instagram_fallback(teks_markdown, judul_topik, gaya), False
+
+
+def _gambar_kotak_pixel(
+    draw,
+    rect: tuple[int, int, int, int],
+    fill: str,
+    border: str,
+    shadow: str | None = None,
+    highlight: str | None = None,
+    px: int = 4,
+) -> None:
+    """Menggambar kartu Hi-Bit Pixel Art dengan sudut bertingkat 1-langkah, bayangan blok, dan sorotan atas."""
+    x1, y1, x2, y2 = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+    if x2 - x1 <= px * 3 or y2 - y1 <= px * 3:
+        draw.rectangle([x1, y1, x2, y2], fill=fill, outline=border, width=max(1, px // 2))
+        return
+
+    if shadow:
+        sx1, sy1, sx2, sy2 = x1 + px + 2, y1 + px + 2, x2 + px + 2, y2 + px + 2
+        draw.rectangle([sx1 + px, sy1, sx2 - px, sy2], fill=shadow)
+        draw.rectangle([sx1, sy1 + px, sx2, sy2 - px], fill=shadow)
+
+    # Border luar bertingkat piksel
+    draw.rectangle([x1 + px, y1, x2 - px, y2], fill=border)
+    draw.rectangle([x1, y1 + px, x2, y2 - px], fill=border)
+    # Isi dalam
+    draw.rectangle([x1 + px, y1 + px, x2 - px, y2 - px], fill=fill)
+    if highlight:
+        draw.rectangle([x1 + px * 2, y1 + px, x2 - px * 2, y1 + px + max(2, px // 2)], fill=highlight)
+
+
+def _gambar_pil_pixel(
+    draw,
+    rect: tuple[int, int, int, int],
+    fill: str,
+    border: str | None = None,
+    px: int = 3,
+) -> None:
+    """Menggambar badge/pil bergaya Hi-Bit Pixel."""
+    x1, y1, x2, y2 = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+    if border:
+        draw.rectangle([x1 + px, y1, x2 - px, y2], fill=border)
+        draw.rectangle([x1, y1 + px, x2, y2 - px], fill=border)
+        draw.rectangle([x1 + px, y1 + px, x2 - px, y2 - px], fill=fill)
+    else:
+        draw.rectangle([x1 + px, y1, x2 - px, y2], fill=fill)
+        draw.rectangle([x1, y1 + px, x2, y2 - px], fill=fill)
+
+
+def _buat_sprite_hibit_mascot(
     pose: int = 0,
     mulut_terbuka: bool = False,
     berkedip: bool = False,
-    skala: int = 9,
+    syal_frame: int = 0,
+    skala: int = 7,
 ):
     """
-    Membuat karakter maskot 16-bit pixel art imut (pelajar bertopi wisuda)
-    lengkap dengan ekspresi mata berkedip, mulut berbicara, 4 pose, dan outline merah menyala (#EF233C).
+    Membuat maskot StudyBuddy AI bergaya Hi-Bit Pixel Art (22x22) dengan shading multi-nada
+    (sorotan topi, kulit 2 nada, jaket kobalt, syal teal berkibar 2-frame, & outline gelap tajam).
     """
     palet = {
-        "H": (30, 41, 59, 255),
-        "G": (245, 158, 11, 255),
-        "S": (253, 213, 177, 255),
-        "E": (15, 23, 42, 255),
-        "M": (217, 119, 87, 255),
-        "R": (220, 58, 70, 255),
-        "B": (67, 78, 230, 255),
-        "Y": (251, 191, 36, 255),
-        "W": (255, 255, 255, 255),
-        "P": (30, 41, 59, 255),
-        "C": (239, 35, 60, 255),
+        "H": (30, 41, 59, 255),     # Topi navy
+        "h": (51, 65, 85, 255),     # Sorotan topi
+        "G": (245, 158, 11, 255),   # Rumbai emas
+        "Y": (253, 224, 71, 255),   # Kilau emas
+        "S": (254, 215, 170, 255),  # Kulit utama
+        "s": (234, 179, 138, 255),  # Bayangan kulit
+        "C": (251, 113, 133, 255),  # Pipi hangat
+        "E": (15, 23, 42, 255),     # Mata hitam
+        "W": (255, 255, 255, 255),  # Kilau mata / kerah
+        "M": (180, 83, 60, 255),    # Mulut senyum
+        "R": (239, 68, 68, 255),    # Mulut bicara
+        "T": (13, 122, 117, 255),   # Syal teal utama
+        "t": (45, 212, 191, 255),   # Sorotan syal teal
+        "B": (46, 69, 200, 255),    # Jaket StudyBuddy kobalt
+        "b": (69, 99, 235, 255),    # Sorotan jaket
+        "d": (30, 46, 138, 255),    # Bayangan jaket
+        "P": (30, 41, 59, 255),     # Celana
+        "K": (248, 250, 252, 255),  # Sepatu putih-krisp
+        "O": (239, 35, 60, 255),    # Aksen sepatu merah
     }
 
-    baris_mata_atas = ".....SSSSSSSS......." if berkedip else ".....SSESSESS......."
-    baris_mata_bawah = ".....SSMSSMSS......." if berkedip else ".....SSESSESS......."
-    if pose == 2 and not berkedip:
-        # Pose ceria sedikit menyipit senyum
-        baris_mata_bawah = ".....SSSSSSSS......."
-    baris_mulut = ".....SSSRRSSS......." if mulut_terbuka else ".....SSSMMSSS......."
+    if berkedip:
+        mata_1 = ".....sSSSSSSSSSSs....."
+        mata_2 = ".....sSEESSSSEESs....."
+    else:
+        mata_1 = ".....sSEWSSSSWEss....."
+        mata_2 = ".....sCEESSSSEEcs.....".replace("c", "C")
+        if pose == 2:
+            mata_2 = ".....sCCSSSSSSCCs....."
+
+    mulut = "......SSSMRRRMSS......" if mulut_terbuka else "......SSSSMMSSSS......"
+    ekor_syal = "tT" if syal_frame % 2 == 0 else ".T"
+    ekor_syal2 = "T." if syal_frame % 2 == 0 else "tT"
 
     if pose == 1:
-        # Pose 1: Menunjuk ke arah kartu materi
+        # Pose 1: Menunjuk kiri-atas ke arah papan materi
         grid = [
-            ".....HHHHHHHHHH.....",
-            "...HHHHHHHHHHHHHH...",
-            ".....HHHHHHHHHH.....",
-            "....G...HHHH........",
-            "....G.SSSSSSSS......",
-            baris_mata_atas,
-            baris_mata_bawah,
-            baris_mulut,
-            "......SSWWSS........",
-            ".....BBBBBBBBBB.....",
-            "....BBBBYYYYBBBBSS..",
-            "...SSBBBYYYYBBB.....",
-            ".....BBBBBBBBBB.....",
-            ".....BBBBBBBBBB.....",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPP..PPP......",
-            ".....CCC....CCC.....",
+            ".......hhhhhhhh.......",
+            "....HHHHHHhhHHHHHH....",
+            "..HHHHHHHHHHHHHHHHHH..",
+            "....G..HHHHHHHHH......",
+            "....Y.SSSSSSSSSS......",
+            mata_1,
+            mata_2,
+            mulut,
+            f"...{ekor_syal}.ttttTTTTtt.....",
+            f"..{ekor_syal2}..TTbBBBBBBbT....",
+            ".SS...bBBBBYYBBBB.....",
+            ".S...dbBBYYYYYYBBbSS..",
+            "......dBBBBBBBBBBd....",
+            "......dBBBBBBBBBBd....",
+            ".......PPPPPPPPPP.....",
+            ".......PPPP..PPPP.....",
+            ".......PPPP..PPPP.....",
+            ".......PPP....PPP.....",
+            "......OOKK....KKOO....",
         ]
     elif pose == 2:
-        # Pose 2: Melambai antusias
+        # Pose 2: Melompat / melambai ceria
         grid = [
-            ".....HHHHHHHHHH.....",
-            "...HHHHHHHHHHHHHH...",
-            ".....HHHHHHHHHH.....",
-            "....G...HHHH........",
-            "....G.SSSSSSSS......",
-            baris_mata_atas,
-            baris_mata_bawah,
-            baris_mulut,
-            "..SS..SSWWSS........",
-            "...SSBBBBBBBBBB.....",
-            ".....BBBYYYYBBBB....",
-            ".....BBBYYYYBBBSS...",
-            ".....BBBBBBBBBB.....",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPP..PPP......",
-            ".....CCC....CCC.....",
-            "....................",
+            ".......hhhhhhhh.......",
+            "....HHHHHHhhHHHHHH....",
+            "..HHHHHHHHHHHHHHHHHH..",
+            "....G..HHHHHHHHH......",
+            "....Y.SSSSSSSSSS......",
+            mata_1,
+            mata_2,
+            mulut,
+            f".SS{ekor_syal}ttttTTTTtt..SS..",
+            f"..S{ekor_syal2}TTbBBBBBBbT.S...",
+            ".....dbBBBYYBBBBb.....",
+            "......dBBYYYYBBd......",
+            "......dBBBBBBBBd......",
+            "......dBBBBBBBBd......",
+            ".......PPPPPPPP.......",
+            ".......PPP..PPP.......",
+            "......PPP....PPP......",
+            ".....OOKK....KKOO.....",
+            "......................",
         ]
     elif pose == 3:
-        # Pose 3: Pose ide brilian dengan percik kuning-oranye di tangan
+        # Pose 3: Ide brilian / memegang kilau energi
         grid = [
-            ".....HHHHHHHHHH.....",
-            "...HHHHHHHHHHHHHH...",
-            ".....HHHHHHHHHH.....",
-            "....G...HHHH......Y.",
-            "....G.SSSSSSSS...YGY",
-            baris_mata_atas + "",
-            baris_mata_bawah[:-2] + "Y.",
-            baris_mulut[:-2] + "..",
-            "......SSWWSS....SS..",
-            ".....BBBBBBBBBBSS...",
-            "....BBBBYYYYBBBB....",
-            "...SSBBBYYYYBBB.....",
-            ".....BBBBBBBBBB.....",
-            ".....BBBBBBBBBB.....",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPP..PPP......",
-            ".....CCC....CCC.....",
+            ".......hhhhhhhh....Y..",
+            "....HHHHHHhhHHHHHHYGY.",
+            "..HHHHHHHHHHHHHHHHHY..",
+            "....G..HHHHHHHHH......",
+            "....Y.SSSSSSSSSS..SS..",
+            mata_1,
+            mata_2,
+            mulut,
+            f"...{ekor_syal}.ttttTTTTtt.S...",
+            f"..{ekor_syal2}..TTbBBBBBBbT....",
+            ".....dbBBBYYBBBBb.....",
+            "...SSdbBBYYYYYYBB.....",
+            "......dBBBBBBBBd......",
+            "......dBBBBBBBBd......",
+            ".......PPPPPPPP.......",
+            ".......PPP..PPP.......",
+            ".......PPP..PPP.......",
+            ".......PPP..PPP.......",
+            "......OOKK..KKOO......",
         ]
     else:
         # Pose 0: Berdiri ramah
         grid = [
-            ".....HHHHHHHHHH.....",
-            "...HHHHHHHHHHHHHH...",
-            ".....HHHHHHHHHH.....",
-            "....G...HHHH........",
-            "....G.SSSSSSSS......",
-            baris_mata_atas,
-            baris_mata_bawah,
-            baris_mulut,
-            "......SSWWSS........",
-            ".....BBBBBBBBBB.....",
-            "....BBBBYYYYBBBB....",
-            "...SSBBBYYYYBBBSS...",
-            ".....BBBBBBBBBB.....",
-            ".....BBBBBBBBBB.....",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPPPPPPP......",
-            "......PPP..PPP......",
-            ".....CCC....CCC.....",
+            ".......hhhhhhhh.......",
+            "....HHHHHHhhHHHHHH....",
+            "..HHHHHHHHHHHHHHHHHH..",
+            "....G..HHHHHHHHH......",
+            "....Y.SSSSSSSSSS......",
+            mata_1,
+            mata_2,
+            mulut,
+            f"...{ekor_syal}.ttttTTTTtt.....",
+            f"..{ekor_syal2}..TTbBBBBBBbT....",
+            ".....dbBBBYYBBBBb.....",
+            "....SdbBBYYYYYYBBdS...",
+            "....S.dBBBBBBBBBB.S...",
+            "......dBBBBBBBBBB.....",
+            ".......PPPPPPPP.......",
+            ".......PPP..PPP.......",
+            ".......PPP..PPP.......",
+            ".......PPP..PPP.......",
+            "......OOKK..KKOO......",
         ]
 
     baris_n = len(grid)
-    kolom_n = len(grid[0])
+    kolom_n = 22
     spr = Image.new("RGBA", (kolom_n + 4, baris_n + 4), (0, 0, 0, 0))
     px = spr.load()
-
     terisi = set()
-    for y, baris in enumerate(grid):
+    for y, baris_raw in enumerate(grid):
+        baris = baris_raw.ljust(kolom_n, ".")[:kolom_n]
         for x, ch in enumerate(baris):
             if ch in palet:
                 px[x + 2, y + 2] = palet[ch]
                 terisi.add((x + 2, y + 2))
 
-    # Outline merah menyala 1 piksel mengelilingi siluet karakter
-    outline_merah = (239, 35, 60, 255)
+    # Outline 1 piksel gelap krisp ala Hi-Bit Pixel Art
+    outline_gelap = (15, 23, 42, 255)
     for x, y in list(terisi):
         for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
             nx, ny = x + dx, y + dy
             if (nx, ny) not in terisi:
-                px[nx, ny] = outline_merah
+                px[nx, ny] = outline_gelap
 
     return spr.resize((spr.width * skala, spr.height * skala), Image.Resampling.NEAREST)
+
+
+def _buat_ikon_hibit_pixel(nama: str, skala: int = 5):
+    """
+    Membuat 10 ikon Hi-Bit Pixel 16x16 multi-nada dengan outline gelap tajam,
+    disesuaikan otomatis oleh skrip video untuk topik belajar.
+    """
+    palet = {
+        "W": (248, 250, 252, 255),
+        "L": (203, 213, 225, 255),
+        "B": (69, 99, 235, 255),
+        "b": (46, 69, 200, 255),
+        "C": (45, 212, 191, 255),
+        "c": (13, 122, 117, 255),
+        "Y": (253, 224, 71, 255),
+        "y": (245, 158, 11, 255),
+        "R": (239, 68, 68, 255),
+        "r": (185, 28, 28, 255),
+        "G": (74, 222, 128, 255),
+        "g": (22, 163, 74, 255),
+        "P": (244, 114, 182, 255),
+        "p": (190, 24, 93, 255),
+        "D": (51, 65, 85, 255),
+    }
+
+    ikon_grids = {
+        "book": [
+            "................",
+            "..BBBBBBBBBB....",
+            ".BWWWWWWWWWWB...",
+            ".BWWWWWWWWWWb...",
+            ".BWBBBBBBWWWb...",
+            ".BWWWWWWWWWWb...",
+            ".BWWCCCCCCWWb...",
+            ".BWWWWWWWWWWb...",
+            ".BWLLLLLLWWWb...",
+            ".BWWWWWWWWWWb...",
+            ".BWWWWWWWWWWb...",
+            ".BBBBBBBBBBBb...",
+            "..BYYYYYYYYb....",
+            "...bbbbbbbb.....",
+            "................",
+            "................",
+        ],
+        "bolt": [
+            "................",
+            ".......YYYY.....",
+            "......YYYY......",
+            ".....YYYY.......",
+            "....YYYYy.......",
+            "...YYYYYYYy.....",
+            "..YYYYYYYYYY....",
+            "......YYYYy.....",
+            ".....YYYYy......",
+            "....YYYY........",
+            "...YYYyy........",
+            "..YYY...........",
+            "..Yy............",
+            ".Y..............",
+            "................",
+            "................",
+        ],
+        "brain": [
+            "................",
+            "...PPPP..PPPP...",
+            "..PWWWWPPWWWWP..",
+            ".PWPPPPPPPPPWWP.",
+            ".PPPPPpPPpPPPPP.",
+            ".PPpPPPPPPpPPPP.",
+            ".PPPPpPPPPPPpPP.",
+            ".pPPPPPpPPpPPPp.",
+            "..pPPPpCCpPPPp..",
+            "...ppPPCCPPpp...",
+            ".....pCCCCp.....",
+            "......cccc......",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+        "leaf": [
+            "................",
+            "..........GGGG..",
+            "........GGGGgG..",
+            "......GGGGGGGG..",
+            ".....GGGWWGGGg..",
+            "....GGGWGGGGg...",
+            "...GGGGGGGGGg...",
+            "...GGGGCCGGGg...",
+            "...GGGCCCGGg....",
+            "....GGCCGGg.....",
+            "....gCCCgg......",
+            "...ggCcc........",
+            "..gg............",
+            ".g..............",
+            "................",
+            "................",
+        ],
+        "flask": [
+            "................",
+            ".....DDDDDD.....",
+            "......LLLL......",
+            "......LWWL......",
+            "......LWWL......",
+            ".....LWWWWL.....",
+            "....LWWWWWWL....",
+            "...LCCCCCCCCL...",
+            "..LCCCWCCCCCCL..",
+            ".LCCCCCCCCcCCCL.",
+            ".LCCcCCCCCCCcCL.",
+            ".LCCCCCCCCCCCCL.",
+            "..LLLLLLLLLLLL..",
+            "................",
+            "................",
+            "................",
+        ],
+        "gear": [
+            "................",
+            "......DDDD......",
+            "...DD.DLLD.DD...",
+            "..DLLDDDDDDLLD..",
+            "..DLLLCCCCLLLD..",
+            "...DLCCCCCCLD...",
+            ".DDLCcDDDDcCLDD.",
+            ".DLCCDDDDDDCCLD.",
+            ".DLCCDDDDDDCCLD.",
+            ".DDLCcDDDDcCLDD.",
+            "...DLCCCCCCLD...",
+            "..DLLLCCCCLLLD..",
+            "..DLLDDDDDDLLD..",
+            "...DD.DLLD.DD...",
+            "......DDDD......",
+            "................",
+        ],
+        "globe": [
+            "................",
+            ".....BBBBBB.....",
+            "...BBCCBBBBBB...",
+            "..BCCCCCBGGGGB..",
+            ".BCCCCBBBBGGGGB.",
+            ".BBBBBBBGGGGGBB.",
+            ".BBCCBBBGGGGGBB.",
+            ".BCCCCBBBBBBBBb.",
+            ".BBCCBBBBGGGBbb.",
+            "..BBBBBBGGGGbb..",
+            "...BBBBBGGGbb...",
+            ".....bbbbbb.....",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+        "chart": [
+            "................",
+            ".DD.............",
+            ".DD.........GG..",
+            ".DD........GGG..",
+            ".DD...BB...GGG..",
+            ".DD...BB...GGG..",
+            ".DD...BB.CCGGG..",
+            ".DD.YYBB.CCGGG..",
+            ".DD.YYBB.CCGGG..",
+            ".DD.YYBB.CCGGG..",
+            ".DD.YYBB.CCGGG..",
+            ".DDDDDDDDDDDDDD.",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+        "trophy": [
+            "................",
+            "..YYYYYYYYYYYY..",
+            ".YYWWWWYYYYYYyY.",
+            ".Y.YYYYYYYYYY.y.",
+            ".Y.YYYYYYYYYy.y.",
+            "..yYYYYYYYYYy...",
+            "...yYYYYYYyy....",
+            ".....yyyyyy.....",
+            "......yyyy......",
+            "......YYYY......",
+            "....yyyyyyyy....",
+            "...DDDDDDDDDD...",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+        "spark": [
+            "................",
+            ".......YY.......",
+            ".......YY.......",
+            "......YYYY......",
+            ".....YYWWYY.....",
+            "..YYYYWWWWYYYY..",
+            ".YYYYWWWWWWYYYY.",
+            ".....YYWWYY.....",
+            "......YYYY......",
+            ".......YY...CC..",
+            ".......YY..CCCC.",
+            "............CC..",
+            "................",
+            "................",
+            "................",
+            "................",
+        ],
+    }
+
+    grid = ikon_grids.get(nama, ikon_grids["book"])
+    spr = Image.new("RGBA", (18, 18), (0, 0, 0, 0))
+    px = spr.load()
+    terisi = set()
+    for y, baris in enumerate(grid[:16]):
+        baris_rapi = baris.ljust(16, ".")[:16]
+        for x, ch in enumerate(baris_rapi):
+            if ch in palet:
+                px[x + 1, y + 1] = palet[ch]
+                terisi.add((x + 1, y + 1))
+
+    outline = (15, 23, 42, 255)
+    for x, y in list(terisi):
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nx, ny = x + dx, y + dy
+            if (nx, ny) not in terisi:
+                px[nx, ny] = outline
+
+    return spr.resize((spr.width * skala, spr.height * skala), Image.Resampling.NEAREST)
+
+
+def _buat_sprite_ilustrasi_pixel(nama: str, skala: int = 7):
+    """
+    Membuat sprite ilustrasi hero Hi-Bit Pixel Art (22x22) multi-nada yang disesuaikan
+    langsung dengan topik materi (jantung, paru-paru, daun fotosintesis, otak, atom, dll).
+    """
+    palet = {
+        "W": (248, 250, 252, 255),
+        "L": (203, 213, 225, 255),
+        "D": (71, 85, 105, 255),
+        "N": (30, 41, 59, 255),
+        "R": (239, 68, 68, 255),
+        "r": (185, 28, 28, 255),
+        "h": (252, 165, 165, 255),
+        "P": (244, 114, 182, 255),
+        "p": (219, 39, 119, 255),
+        "q": (251, 207, 232, 255),
+        "B": (59, 130, 246, 255),
+        "b": (29, 78, 216, 255),
+        "s": (147, 197, 253, 255),
+        "C": (45, 212, 191, 255),
+        "c": (13, 122, 117, 255),
+        "G": (34, 197, 94, 255),
+        "g": (21, 128, 61, 255),
+        "l": (134, 239, 172, 255),
+        "Y": (253, 224, 71, 255),
+        "y": (245, 158, 11, 255),
+        "O": (180, 83, 9, 255),
+        "K": (254, 243, 199, 255),
+    }
+
+    grids = {
+        "jantung": [
+            "......r.r..r..........",
+            "......RRR.RR..........",
+            "..BB..RRR.RR..........",
+            "..sB..RRRRRRR.........",
+            "..bBBBBrrrrRRR........",
+            "..bB..rRRRRRRRRR......",
+            "....hhRRRRRRRRRRh.....",
+            "...hWWWRRRRRRRRRRh....",
+            "...hWWRRRRRRRRrRRr....",
+            "...RRRRRRRRRRRRRrr....",
+            "...RRRRRRBBBBBRRrr....",
+            "...RRRRRRbRRRRRRrr....",
+            "....RRRRRRRRRRRRr.....",
+            "....RRRRbRRRRRRrr.....",
+            ".....RRRRbRRRRrr......",
+            "......RRRRRRRrr.......",
+            ".......RRRRRrr........",
+            "........RRRrr.........",
+            ".........Rrr..........",
+            "..........r...........",
+        ],
+        "paru_napas": [
+            ".........LLLL.........",
+            ".........NCCN.........",
+            ".........LLLL.........",
+            ".........NCCN.........",
+            ".....ppppLCCLpppp.....",
+            "...pqPPPPN..NPPPPpp...",
+            "..pqPPPPPP..PPPPPPpp..",
+            "..pPPPPPPp..pPPPPPPp..",
+            ".pqPPPqPPp..pPPqPPPpp.",
+            ".pPPPpCPp....pPCpPPPp.",
+            ".pPPPCPp......pPCPPPp.",
+            ".pPPPPPp......pPPPPPp.",
+            ".pPPqPPp......pPPqPPp.",
+            ".pPPPPpp......ppPPPPp.",
+            ".ppPPPp........pPPPpp.",
+            "..pppp..........pppp..",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "fotosintesis": [
+            ".............gggggg...",
+            "..........gggGGGGGGg..",
+            "........ggGGGllllGGGg.",
+            "......ggGGGlWWWWllGGG.",
+            ".....gGGGGlWWGGGGGGGG.",
+            "....gGGGGlGGGGggGGGGG.",
+            "...gGGGGlGGGGgGGgGGG..",
+            "..gGGGGlGGGGgGGGGGGg..",
+            "..gGGGlGGGGgGGGGGGg...",
+            ".gGGGlGGGGgGGGGGGg....",
+            ".gGGGgGGGgGGGGGGg.....",
+            ".gGGgGGGGGGGGGGg......",
+            "..ggGGGGGGGGGGg.......",
+            "..g.gGGGGGGGGg........",
+            ".g...ggggggg..........",
+            "g.....................",
+            "g.....................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "otak": [
+            ".....pppppp..pppppp...",
+            "...pqPPPPPPppPPPPPPp..",
+            "..pqPPPqqPPPPPPqqPPpp.",
+            ".pqPPqqPPPPppPPPPqqPPp",
+            ".pPPPPpPPPPppPPPPpPPPp",
+            ".pPPPpCCpPPppPPpCCpPPp",
+            ".pPPPpPPpPPPPPPpPPpPPp",
+            ".ppPPPPqqPPPPPPqqPPPpp",
+            "..pPPPppppPPPPppppPPp.",
+            "..ppPPPPpPPPPPPpPPPPp.",
+            "...pppPPPpCCCCpPPPpp..",
+            ".....ppppppCCpppppp...",
+            "..........CCCC........",
+            "...........cc.........",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "atom_kimia": [
+            ".......DDDDDDDD.......",
+            "........LLLLLL........",
+            "........LWWWWL........",
+            "........LWWWWL........",
+            ".......LWWWWWWL.......",
+            "......LWWWWWWWWL......",
+            ".....LWWWWWWWWWWL.....",
+            "....LWWCCCCCCCCWWL....",
+            "...LWWCCWWCCCCCCWWL...",
+            "..LWWCCCCCCCCCcCCCWL..",
+            ".LWWCCCCWCCCCCCcCCCWL.",
+            ".LWCCCcCCCCCCCCcCCCWL.",
+            ".LCCCCCCCCCCCCCCcCCCL.",
+            "..LCCCCCCCCcCCCCCCcL..",
+            "...LLLLLLLLLLLLLLLL...",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "tata_surya": [
+            "......BBBBBBBBBB......",
+            "....BBssBBBBGGGGBB....",
+            "...BsssBBBBGGGGGGGB...",
+            "..BssBBWWWWGGGGGGGGB..",
+            ".BBBBBWWWWWWGGGGGGgBB.",
+            ".BBBBBBBBBBGGGGGGggGB.",
+            ".BBBGGGGBBBBBBBBBBBBB.",
+            ".BBGGGGGGGBBBBBWWWWBB.",
+            ".BGGGGGGGGgBBBBWWWWWB.",
+            ".BBGGGGGGgBBBBBBBBBBB.",
+            "..BBBGGGgBBBBBBGGGBB..",
+            "...BBBBBBBBBBBGGGGB...",
+            "....BBBBbBBBBBBbbb....",
+            "......bbbbbbbbbb......",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "listrik_fisika": [
+            "......YYYYYYYYYY......",
+            "....YYWWWWWWWWWWYY....",
+            "...YWWYYYYYYYYYYWWY...",
+            "..YWWYYYYyyyyYYYYWWY..",
+            "..YWWYYYyyyyyyYYYWWY..",
+            "..YYYYYYyWWWWyYYYYYY..",
+            "..YYYYYYyWWWWyYYYYYY..",
+            "...YYYYYYyyyyYYYYYY...",
+            "....YYYYYyWWyYYYYY....",
+            ".....YYYYyWWyYYYY.....",
+            "......YYYYyyYYYY......",
+            ".......DDDDDDDD.......",
+            ".......LLLLLLLL.......",
+            ".......DDDDDDDD.......",
+            ".......LLLLLLLL.......",
+            "........DDDDDD........",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "komputer_ai": [
+            "....Y..Y..Y..Y..Y.....",
+            "....Y..Y..Y..Y..Y.....",
+            "..NNNNNNNNNNNNNNNNN...",
+            "YYNDDDDDDDDDDDDDDDNYY.",
+            "..NDNNNNNNNNNNNNNDN...",
+            "YYNDNCCCCCCCCCCNNDNYY.",
+            "..NDNCWWWWWWWWCCNDN...",
+            "YYNDNCWBBBBBBWCCNDNYY.",
+            "..NDNCWBYYYYBWCCNDN...",
+            "YYNDNCWBBBBBBWCCNDNYY.",
+            "..NDNCWWWWWWWWCCNDN...",
+            "YYNDNCCCCCCCCCCNNDNYY.",
+            "..NDNNNNNNNNNNNNNDN...",
+            "YYNDDDDDDDDDDDDDDDNYY.",
+            "..NNNNNNNNNNNNNNNNN...",
+            "....Y..Y..Y..Y..Y.....",
+            "....Y..Y..Y..Y..Y.....",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "sejarah_peta": [
+            "....KKKKKKKKKKKKKK....",
+            "...KWWWWWWWWWWWWWWK...",
+            "..KWWKKKKKKKKKKKKWWK..",
+            "..KWWKOOOOOOOOOOOKWK..",
+            "..KWWKKKKKKKKKKKKWWK..",
+            "...KWKOOOKKrrKKKKWK...",
+            "...KWKKKKKrrrrKKKWK...",
+            "...KWKOOOOKrrKKKKWK...",
+            "...KWKKKKKKKKKKKKWK...",
+            "...KWKOOOOOOOKKKKWK...",
+            "...KWKKKKKKKKKKKKWK...",
+            "..KWWKKKKKKKKKKKKWWK..",
+            "..KKKKKKKKKKKKKKKKKK..",
+            "...yyyyyyyyyyyyyyyy...",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+        "buku_ilmu": [
+            "......................",
+            ".BBBBBBBB....BBBBBBBB.",
+            "BWWWWWWWWB..BWWWWWWWWB",
+            "BWWLLLLWWB..BWWCCCCWWB",
+            "BWWWWWWWWB..BWWWWWWWWB",
+            "BWWBBBBWWB..BWWLLLLWWB",
+            "BWWWWWWWWB..BWWWWWWWWB",
+            "BWWLLLLWWB..BWWYYYYWWB",
+            "BWWWWWWWWB..BWWWWWWWWB",
+            "BWWWWWWWWB..BWWWWWWWWB",
+            "BWWWWWWWWB..BWWWWWWWWB",
+            ".bbbbbbbbBbbBbbbbbbbb.",
+            "..LLLLLLLNNNNLLLLLLL..",
+            "...bbbbbbNYYNbbbbbb...",
+            "..........YY..........",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+            "......................",
+        ],
+    }
+
+    grid = grids.get(nama, grids["buku_ilmu"])
+    spr = Image.new("RGBA", (24, 22), (0, 0, 0, 0))
+    px = spr.load()
+    terisi = set()
+    for y, baris in enumerate(grid[:20]):
+        baris_rapi = baris.ljust(22, ".")[:22]
+        for x, ch in enumerate(baris_rapi):
+            if ch in palet:
+                px[x + 1, y + 1] = palet[ch]
+                terisi.add((x + 1, y + 1))
+
+    outline = (15, 23, 42, 255)
+    for x, y in list(terisi):
+        for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nx, ny = x + dx, y + dy
+            if (nx, ny) not in terisi:
+                px[nx, ny] = outline
+
+    return spr.resize((spr.width * skala, spr.height * skala), Image.Resampling.NEAREST)
+
+
+def _gambar_ilustrasi_materi_animasi(
+    frame,
+    draw,
+    nama_visual: str,
+    kotak: tuple[int, int, int, int],
+    waktu_detik: float,
+    progres_scene: float,
+    sprite_ilustrasi: dict,
+    gelap: bool = False,
+) -> None:
+    """
+    Menggambar adegan ilustrasi Hi-Bit Pixel hidup dan teranimasi penuh sesuai topik materi
+    di dalam area `kotak` (mis. jantung berdetak + aliran darah + gelombang EKG, daun + sinar surya + O2,
+    heliks ganda DNA berputar, sinapsis otak menyala, elektron mengorbit, dsb.).
+    """
+    x1, y1, x2, y2 = kotak
+    w = max(80, x2 - x1)
+    h = max(80, y2 - y1)
+    cx = (x1 + x2) // 2
+    cy = (y1 + y2) // 2
+    spr_base = sprite_ilustrasi.get(nama_visual) or sprite_ilustrasi.get("buku_ilmu")
+
+    def _tempel_spr(img_spr, px_cx: int, px_cy: int, faktor: float = 1.0) -> None:
+        if img_spr is None:
+            return
+        max_w = int(w * 0.62)
+        max_h = int(h * 0.66)
+        rasio_batas = min(1.0, max_w / float(max(1, img_spr.width)), max_h / float(max(1, img_spr.height)))
+        f_final = max(0.35, rasio_batas * faktor)
+        nw = max(16, int(img_spr.width * f_final))
+        nh = max(16, int(img_spr.height * f_final))
+        img_jadi = img_spr.resize((nw, nh), Image.Resampling.NEAREST) if abs(f_final - 1.0) > 0.02 else img_spr
+        frame.paste(img_jadi, (px_cx - nw // 2, px_cy - nh // 2), img_jadi)
+
+    if nama_visual == "jantung":
+        # Detak lub-dub realistis + aliran sel darah merah/biru + monitor EKG hidup di bawah
+        fase = (waktu_detik * 1.25) % 1.0
+        if fase < 0.14:
+            skala_detak = 1.13
+        elif 0.22 <= fase < 0.34:
+            skala_detak = 1.07
+        else:
+            skala_detak = 1.0
+
+        # Jalur pembuluh darah piksel keluar/masuk jantung
+        cy_j = cy - int(h * 0.10)
+        draw.rectangle([x1 + 18, cy_j - 6, cx - 24, cy_j + 6], fill="#2563EB")
+        draw.rectangle([cx + 24, cy_j - 12, x2 - 18, cy_j], fill="#DC2626")
+        for i_p in range(4):
+            t_p = ((waktu_detik * 0.85 + i_p * 0.25) % 1.0)
+            bx_masuk = int(x1 + 22 + t_p * max(20, (cx - x1 - 54)))
+            bx_keluar = int(cx + 32 + t_p * max(20, (x2 - cx - 54)))
+            draw.rectangle([bx_masuk - 4, cy_j - 4, bx_masuk + 4, cy_j + 4], fill="#93C5FD")
+            draw.rectangle([bx_keluar - 4, cy_j - 10, bx_keluar + 4, cy_j - 2], fill="#FCA5A5")
+
+        _tempel_spr(spr_base, cx, cy_j, faktor=skala_detak)
+
+        # Layar Monitor EKG piksel di bagian bawah kotak
+        ekg_y1, ekg_y2 = y2 - 48, y2 - 8
+        _gambar_kotak_pixel(draw, (x1 + 12, ekg_y1, x2 - 12, ekg_y2), "#07131E", "#2DD4BF", px=3)
+        ekg_mid = (ekg_y1 + ekg_y2) // 2
+        lebar_ekg = max(40, (x2 - 22) - (x1 + 22))
+        titik_ekg: list[tuple[int, int]] = []
+        for dx in range(0, lebar_ekg, 4):
+            u = ((dx / float(lebar_ekg)) * 2.4 - waktu_detik * 1.1) % 1.0
+            dy = 0
+            if 0.30 <= u < 0.38:
+                dy = -4
+            elif 0.38 <= u < 0.43:
+                dy = 5
+            elif 0.43 <= u < 0.49:
+                dy = -14
+            elif 0.49 <= u < 0.55:
+                dy = 9
+            elif 0.62 <= u < 0.74:
+                dy = -5
+            titik_ekg.append((x1 + 20 + dx, ekg_mid + dy))
+        if len(titik_ekg) >= 2:
+            draw.line(titik_ekg, fill="#4ADE80", width=3)
+        draw.rectangle([x2 - 34, ekg_y1 + 10, x2 - 24, ekg_y1 + 20], fill="#EF4444" if skala_detak > 1.02 else "#7F1D1D")
+
+    elif nama_visual == "paru_napas":
+        # Paru-paru mengembang-mengempis teratur + partikel O2 masuk melalui trakea
+        napas = 0.94 + 0.14 * (0.5 + 0.5 * math.sin(waktu_detik * 2.6))
+        _tempel_spr(spr_base, cx, cy + 6, faktor=napas)
+        for i_o in range(5):
+            t_o = (waktu_detik * 0.75 + i_o * 0.2) % 1.0
+            ox = cx + int(math.sin(t_o * 6.0 + i_o) * 14) + (0 if t_o < 0.45 else (-26 if i_o % 2 == 0 else 26))
+            oy = int(y1 + 14 + t_o * (h * 0.55))
+            draw.rectangle([ox - 4, oy - 4, ox + 4, oy + 4], fill="#2DD4BF")
+        _gambar_pil_pixel(draw, (x1 + 16, y2 - 38, x1 + 128, y2 - 12), "#102C2E", "#2DD4BF", px=2)
+        _gambar_teks_tengah(draw, x1 + 72, y2 - 32, "O2 MASUK", 96, 12, 10, True, "#2DD4BF")
+
+    elif nama_visual == "fotosintesis":
+        # Matahari bersinar + berkas cahaya jatuh ke daun + gelembung O2 naik ke atas
+        sx_sun, sy_sun = x1 + 48, y1 + 44
+        denyut_s = int(4 * math.sin(waktu_detik * 4.0))
+        draw.rectangle([sx_sun - 22 - denyut_s, sy_sun - 22 - denyut_s, sx_sun + 22 + denyut_s, sy_sun + 22 + denyut_s], fill="#F59E0B")
+        draw.rectangle([sx_sun - 14, sy_sun - 14, sx_sun + 14, sy_sun + 14], fill="#FDE047")
+        for i_r in range(4):
+            tr = (waktu_detik * 0.9 + i_r * 0.25) % 1.0
+            rx = int(sx_sun + 16 + tr * (cx - sx_sun + 10))
+            ry = int(sy_sun + 14 + tr * (cy - sy_sun + 10))
+            draw.rectangle([rx - 4, ry - 4, rx + 4, ry + 4], fill="#FDE047")
+        _tempel_spr(spr_base, cx + 12, cy + 16, faktor=1.02)
+        for i_b in range(5):
+            tb = (waktu_detik * 0.65 + i_b * 0.21) % 1.0
+            bx = cx + 32 + (i_b - 2) * 26
+            by = int(cy + 10 - tb * (h * 0.52))
+            draw.rectangle([bx - 5, by - 5, bx + 5, by + 5], fill="#2DD4BF", outline="#0F172A", width=1)
+
+    elif nama_visual == "otak":
+        # Otak dengan jalur saraf & percikan sinapsis menyala bolak-balik
+        for i_w, dy in enumerate((-48, 0, 48)):
+            draw.rectangle([x1 + 20, cy + dy - 2, x2 - 20, cy + dy + 2], fill="#334155" if gelap else "#CBD5E1")
+            t_s = (waktu_detik * 1.1 + i_w * 0.33) % 1.0
+            sx_k = int(cx - t_s * (w * 0.42))
+            sx_r = int(cx + t_s * (w * 0.42))
+            warna_s = "#2DD4BF" if i_w % 2 == 0 else "#FBBF24"
+            draw.rectangle([sx_k - 5, cy + dy - 5, sx_k + 5, cy + dy + 5], fill=warna_s)
+            draw.rectangle([sx_r - 5, cy + dy - 5, sx_r + 5, cy + dy + 5], fill=warna_s)
+        _tempel_spr(spr_base, cx, cy, faktor=1.02 + 0.04 * math.sin(waktu_detik * 4.0))
+
+    elif nama_visual == "dna_sel":
+        # Heliks Ganda DNA Hi-Bit Pixel berputar secara prosedural
+        amp_x = min(78, int(w * 0.26))
+        langkah_n = 12
+        y_atas = y1 + 26
+        y_bawah = y2 - 26
+        jarak_y = max(12, (y_bawah - y_atas) // max(1, langkah_n - 1))
+        for i_d in range(langkah_n):
+            yy = y_atas + i_d * jarak_y
+            sudut = waktu_detik * 3.4 + i_d * 0.55
+            dx = int(math.sin(sudut) * amp_x)
+            x_a = cx - dx
+            x_b = cx + dx
+            # Anak tangga pasangan basa
+            kiri, kanan = min(x_a, x_b), max(x_a, x_b)
+            if kanan - kiri > 8:
+                draw.rectangle([kiri, yy - 3, cx, yy + 3], fill="#FBBF24")
+                draw.rectangle([cx, yy - 3, kanan, yy + 3], fill="#F472B6")
+            # Dua untai heliks utama
+            s_a = 9 if math.cos(sudut) >= 0 else 6
+            s_b = 6 if math.cos(sudut) >= 0 else 9
+            draw.rectangle([x_a - s_a, yy - s_a, x_a + s_a, yy + s_a], fill="#2DD4BF", outline="#0F172A", width=2)
+            draw.rectangle([x_b - s_b, yy - s_b, x_b + s_b, yy + s_b], fill="#4563EB", outline="#0F172A", width=2)
+
+    elif nama_visual == "atom_kimia":
+        # Inti atom menyala + 3 elektron mengorbit + labu erlenmeyer mini di sudut
+        r_x, r_y = min(115, int(w * 0.34)), min(64, int(h * 0.24))
+        warna_orb = "#334155" if gelap else "#CBD5E1"
+        draw.ellipse([cx - r_x, cy - r_y, cx + r_x, cy + r_y], outline=warna_orb, width=3)
+        draw.ellipse([cx - r_y, cy - r_x // 2 - 20, cx + r_y, cy + r_x // 2 + 20], outline=warna_orb, width=3)
+        # Inti proton-neutron
+        draw.rectangle([cx - 16, cy - 16, cx + 16, cy + 16], fill="#EF4444", outline="#0F172A", width=2)
+        draw.rectangle([cx - 4, cy - 14, cx + 14, cy + 4], fill="#FBBF24")
+        # 3 Elektron mengorbit
+        for i_e, (rx, ry, spd, warna_e) in enumerate(((r_x, r_y, 2.8, "#2DD4BF"), (r_y, r_x // 2 + 20, -3.4, "#FBBF24"), (r_x - 24, r_y - 16, 2.2, "#4563EB"))):
+            ang = waktu_detik * spd + i_e * 2.1
+            ex = cx + int(math.cos(ang) * rx)
+            ey = cy + int(math.sin(ang) * ry)
+            draw.rectangle([ex - 7, ey - 7, ex + 7, ey + 7], fill=warna_e, outline="#0F172A", width=2)
+        if spr_base is not None:
+            _tempel_spr(spr_base, x2 - 58, y2 - 58, faktor=0.52)
+
+    elif nama_visual == "tata_surya":
+        # Orbit planet dengan Bumi berotasi & Bulan mengorbit
+        for bx, by in ((x1 + 32, y1 + 28), (x2 - 36, y1 + 42), (x1 + 42, y2 - 36)):
+            _gambar_bintang_pixel(draw, bx, by, waktu_detik * 3.0 + bx, "#FDE047", 5)
+        r_orb = min(110, int(min(w, h) * 0.38))
+        draw.ellipse([cx - r_orb, cy - int(r_orb * 0.65), cx + r_orb, cy + int(r_orb * 0.65)], outline="#334155" if gelap else "#CBD5E1", width=3)
+        _tempel_spr(spr_base, cx, cy, faktor=0.95)
+        ang_m = waktu_detik * 2.2
+        mx = cx + int(math.cos(ang_m) * r_orb)
+        my = cy + int(math.sin(ang_m) * (r_orb * 0.65))
+        draw.rectangle([mx - 10, my - 10, mx + 10, my + 10], fill="#E2E8F0", outline="#0F172A", width=2)
+
+    elif nama_visual == "listrik_fisika":
+        # Rangkaian listrik piksel + muatan mengalir + bohlam menyala
+        pad = 24
+        draw.rectangle([x1 + pad, cy, x2 - pad, y2 - pad], outline="#F59E0B", width=4)
+        for i_c in range(6):
+            t_c = (waktu_detik * 0.9 + i_c / 6.0) % 1.0
+            cx_dot = int(x1 + pad + t_c * (w - 2 * pad))
+            draw.rectangle([cx_dot - 4, y2 - pad - 4, cx_dot + 4, y2 - pad + 4], fill="#FDE047")
+        _tempel_spr(spr_base, cx, cy - 16, faktor=1.0 + 0.05 * math.sin(waktu_detik * 6.0))
+        _gambar_bintang_pixel(draw, cx - 84, cy - 36, waktu_detik * 5.0, "#FDE047", 7)
+        _gambar_bintang_pixel(draw, cx + 84, cy - 36, waktu_detik * 5.0 + 1.5, "#2DD4BF", 7)
+
+    elif nama_visual == "komputer_ai":
+        # Chip AI dengan paket data bercahaya meluncur di jalur bus
+        for dx_d, dy_d in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            lx = cx + dx_d * int(w * 0.36)
+            ly = cy + dy_d * int(h * 0.34)
+            draw.line([(cx, cy), (lx, ly)], fill="#2DD4BF", width=4)
+            t_d = (waktu_detik * 1.4) % 1.0
+            px_d = int(cx + dx_d * t_d * (w * 0.34))
+            py_d = int(cy + dy_d * t_d * (h * 0.32))
+            draw.rectangle([px_d - 5, py_d - 5, px_d + 5, py_d + 5], fill="#FBBF24")
+            draw.rectangle([lx - 8, ly - 8, lx + 8, ly + 8], fill="#4563EB", outline="#0F172A", width=2)
+        _tempel_spr(spr_base, cx, cy, faktor=0.96)
+
+    elif nama_visual == "ekonomi_grafik":
+        # Grafik batang piksel naik bertahap + garis tren emas + koin berkilau
+        base_y = y2 - 34
+        draw.rectangle([x1 + 26, base_y, x2 - 26, base_y + 4], fill="#64748B")
+        tinggi_bar = [0.32, 0.48, 0.62, 0.78, 0.94]
+        warna_bar = ["#4563EB", "#2DD4BF", "#4563EB", "#2DD4BF", "#FBBF24"]
+        lebar_slot = max(24, (w - 84) // len(tinggi_bar))
+        titik_tren: list[tuple[int, int]] = []
+        for idx_b, rasio_h in enumerate(tinggi_bar):
+            muncul_b = _ease_out_cubic(min(1.0, max(0.08, (progres_scene - idx_b * 0.08) / 0.30)))
+            bh = int((h - 86) * rasio_h * muncul_b)
+            bx1 = x1 + 42 + idx_b * lebar_slot
+            bx2 = bx1 + max(16, lebar_slot - 14)
+            _gambar_kotak_pixel(draw, (bx1, base_y - bh, bx2, base_y), warna_bar[idx_b], "#0F172A", px=3)
+            titik_tren.append(((bx1 + bx2) // 2, base_y - bh - 12))
+        if len(titik_tren) >= 2:
+            draw.line(titik_tren, fill="#EF4444", width=4)
+        _gambar_bintang_pixel(draw, titik_tren[-1][0], titik_tren[-1][1] - 12, waktu_detik * 4.0, "#FBBF24", 7)
+
+    elif nama_visual == "sejarah_peta":
+        # Gulungan sejarah + garis waktu 3 tonggak menyala berurutan
+        _tempel_spr(spr_base, cx, cy - 22, faktor=0.92)
+        yt = y2 - 34
+        draw.rectangle([x1 + 36, yt - 2, x2 - 36, yt + 2], fill="#D97706")
+        for idx_t in range(3):
+            tx = x1 + 64 + idx_t * ((w - 128) // 2)
+            aktif = progres_scene >= (0.12 + idx_t * 0.20)
+            draw.rectangle([tx - 10, yt - 10, tx + 10, yt + 10], fill="#FBBF24" if aktif else "#64748B", outline="#0F172A", width=2)
+
+    else:
+        # buku_ilmu: Buku terbuka melayang + partikel bintang ide naik ke atas
+        oy = int(5 * math.sin(waktu_detik * 3.0))
+        _tempel_spr(spr_base, cx, cy + oy + 8, faktor=1.0)
+        for idx_s in range(4):
+            ts = (waktu_detik * 0.6 + idx_s * 0.25) % 1.0
+            sx_p = cx + (idx_s - 1.5) * 38
+            sy_p = int(cy - 18 - ts * (h * 0.34))
+            _gambar_bintang_pixel(draw, int(sx_p), sy_p, waktu_detik * 3.0 + idx_s, "#FBBF24" if idx_s % 2 == 0 else "#2DD4BF", 6)
+
+
+def _buat_latar_panggung_hibit(panggung: str, lebar: int = 960, tinggi: int = 540):
+    """
+    Membuat 6 latar panggung Hi-Bit Pixel Art yang benar-benar berbeda per scene
+    (di-cache sekali per scene agar 30 FPS ringan dan anti-monoton).
+    """
+    if panggung == "stage_hook":
+        kanvas = Image.new("RGB", (lebar, tinggi), "#0B1120")
+        draw = ImageDraw.Draw(kanvas)
+        pita_langit = [(0, 140, "#0B1120"), (140, 270, "#131D31"), (270, 390, "#19294A"), (390, 540, "#1E3A5F")]
+        for y1, y2, warna in pita_langit:
+            draw.rectangle([0, y1, lebar, y2], fill=warna)
+        # Pita dithering pixel horizontal
+        for x in range(0, lebar, 12):
+            draw.rectangle([x, 266, x + 6, 272], fill="#19294A")
+            draw.rectangle([x + 6, 386, x + 12, 392], fill="#1E3A5F")
+        # Siluet kota / bukit pixel di horizon bawah
+        tinggi_gedung = [74, 48, 92, 60, 108, 52, 84, 68, 96, 56, 80, 62, 104, 54, 86, 66]
+        lebar_gedung = lebar // len(tinggi_gedung)
+        for i_g, h_g in enumerate(tinggi_gedung):
+            gx1 = i_g * lebar_gedung
+            gx2 = gx1 + lebar_gedung
+            gy1 = 478 - h_g
+            draw.rectangle([gx1, gy1, gx2, 478], fill="#0F172A")
+            if h_g > 65:
+                draw.rectangle([gx1 + 12, gy1 + 14, gx1 + 18, gy1 + 20], fill="#FDE047")
+                draw.rectangle([gx1 + 28, gy1 + 26, gx1 + 34, gy1 + 32], fill="#2DD4BF")
+        draw.rectangle([0, 478, lebar, tinggi], fill="#080D1A")
+        return kanvas
+
+    if panggung == "stage_desk":
+        kanvas = Image.new("RGB", (lebar, tinggi), "#FBF6EC")
+        draw = ImageDraw.Draw(kanvas)
+        for y in range(20, 420, 28):
+            for x in range(20, lebar, 28):
+                draw.rectangle([x, y, x + 3, y + 3], fill="#EBDFC8")
+        # Jendela piksel di pojok kanan atas
+        _gambar_kotak_pixel(draw, (654, 70, 910, 232), "#BAE6FD", "#78350F", shadow="#E7DCC9", px=4)
+        draw.rectangle([670, 182, 894, 224], fill="#7DD3FC")
+        # Awan pixel di jendela
+        draw.rectangle([700, 104, 756, 120], fill="#FFFFFF")
+        draw.rectangle([714, 94, 744, 106], fill="#FFFFFF")
+        draw.rectangle([808, 128, 866, 144], fill="#FFFFFF")
+        draw.rectangle([778, 74, 784, 228], fill="#78350F")
+        draw.rectangle([658, 146, 906, 152], fill="#78350F")
+        # Meja belajar kayu piksel di bawah
+        draw.rectangle([0, 422, lebar, 430], fill="#78350F")
+        draw.rectangle([0, 430, lebar, 444], fill="#D97706")
+        draw.rectangle([0, 444, lebar, 480], fill="#92400E")
+        draw.rectangle([0, 480, lebar, tinggi], fill="#F1E7D5")
+        # Cangkir piksel hangat di atas meja (bebas bentrok dengan maskot & kartu)
+        _gambar_kotak_pixel(draw, (524, 396, 558, 424), "#FFFFFF", "#1E293B", px=3)
+        draw.rectangle([530, 402, 552, 412], fill="#92400E")
+        return kanvas
+
+    if panggung == "stage_phone":
+        kanvas = Image.new("RGB", (lebar, tinggi), "#F1F5F9")
+        draw = ImageDraw.Draw(kanvas)
+        for y in range(18, tinggi, 24):
+            for x in range(18, lebar, 24):
+                draw.rectangle([x, y, x + 3, y + 3], fill="#CBD5E1")
+        # Blok aksen geometris piksel di sisi kanan
+        draw.rectangle([500, 56, 960, 120], fill="#E0E7FF")
+        draw.rectangle([580, 120, 960, 220], fill="#ECFDF5")
+        draw.rectangle([660, 420, 960, 482], fill="#FEF3C7")
+        return kanvas
+
+    if panggung == "stage_versus":
+        kanvas = Image.new("RGB", (lebar, tinggi), "#F8FAFC")
+        draw = ImageDraw.Draw(kanvas)
+        # Sisi kiri slate-biru, sisi kanan mint-teal
+        draw.rectangle([0, 0, lebar // 2, tinggi], fill="#F8FAFC")
+        draw.rectangle([lebar // 2, 0, lebar, tinggi], fill="#ECFDF5")
+        for y in range(20, tinggi, 24):
+            for x in range(20, lebar // 2 - 12, 24):
+                draw.rectangle([x, y, x + 3, y + 3], fill="#DBEAFE")
+            for x in range(lebar // 2 + 16, lebar, 24):
+                draw.rectangle([x, y, x + 3, y + 3], fill="#A7F3D0")
+        # Garis pemisah piksel tengah
+        draw.rectangle([lebar // 2 - 3, 56, lebar // 2 + 3, 476], fill="#1E293B")
+        return kanvas
+
+    if panggung == "stage_diagram":
+        kanvas = Image.new("RGB", (lebar, tinggi), "#0B1120")
+        draw = ImageDraw.Draw(kanvas)
+        # Blueprint pixel grid
+        for x in range(24, lebar, 32):
+            draw.line([(x, 0), (x, tinggi)], fill="#162238", width=1)
+        for y in range(24, tinggi, 32):
+            draw.line([(0, y), (lebar, y)], fill="#162238", width=1)
+        # Siku blueprint menyala di sudut area
+        for sx, sy, dx, dy in ((28, 60, 1, 1), (lebar - 28, 60, -1, 1), (28, 476, 1, -1), (lebar - 28, 476, -1, -1)):
+            draw.rectangle([min(sx, sx + dx * 22), sy, max(sx, sx + dx * 22), sy + dy * 4 if dy > 0 else sy], fill="#2DD4BF")
+            draw.rectangle([sx, min(sy, sy + dy * 22), sx + dx * 4 if dx > 0 else sx, max(sy, sy + dy * 22)], fill="#2DD4BF")
+        return kanvas
+
+    # stage_outro: Senja kemenangan piksel RPG + lantai emas
+    kanvas = Image.new("RGB", (lebar, tinggi), "#131D31")
+    draw = ImageDraw.Draw(kanvas)
+    for y1, y2, warna in ((0, 160, "#131D31"), (160, 290, "#1E2F52"), (290, 390, "#312E81"), (390, 446, "#92400E"), (446, 540, "#0F172A")):
+        draw.rectangle([0, y1, lebar, y2], fill=warna)
+    for x in range(0, lebar, 16):
+        draw.rectangle([x, 386, x + 8, 394], fill="#F59E0B")
+    return kanvas
+
+
+def _gambar_teks_tengah(
+    draw,
+    cx: int,
+    y: int,
+    teks: str,
+    lebar_maks: int,
+    ukuran_awal: int,
+    ukuran_min: int,
+    tebal: bool,
+    warna: str,
+) -> int:
+    """Menggambar satu baris teks rata tengah tepat pada cx tanpa terpotong."""
+    teks_bersih = _potong_kata_rapi(teks, maks_kar=48)
+    for ukuran in range(ukuran_awal, ukuran_min - 1, -2):
+        font = _muat_font_slide(ukuran, tebal=tebal)
+        bbox = draw.textbbox((0, 0), teks_bersih, font=font)
+        w = bbox[2] - bbox[0]
+        if w <= lebar_maks:
+            draw.text((cx - w // 2, y), teks_bersih, fill=warna, font=font)
+            return bbox[3]
+
+    font_min = _muat_font_slide(ukuran_min, tebal=tebal)
+    kata_list = teks_bersih.split()
+    while len(kata_list) > 1:
+        kata_list.pop()
+        kandidat = " ".join(kata_list)
+        bbox = draw.textbbox((0, 0), kandidat, font=font_min)
+        w = bbox[2] - bbox[0]
+        if w <= lebar_maks:
+            draw.text((cx - w // 2, y), kandidat, fill=warna, font=font_min)
+            return bbox[3]
+    bbox = draw.textbbox((0, 0), teks_bersih[:14], font=font_min)
+    draw.text((cx - (bbox[2] - bbox[0]) // 2, y), teks_bersih[:14], fill=warna, font=font_min)
+    return int(ukuran_min * 1.2)
 
 
 def _gambar_teks_pas_kotak(
@@ -2159,8 +3643,8 @@ def _gambar_teks_bungkus_kotak(
     warna: str,
     maks_baris: int = 2,
 ) -> int:
-    """Menggambar teks kata kunci maksimal 2 baris rapi di dalam kartu sempit (seperti kartu perbandingan)."""
-    teks_bersih = _potong_kata_rapi(teks, maks_kar=42)
+    """Menggambar teks kata kunci maksimal 2-3 baris rapi di dalam kartu sempit."""
+    teks_bersih = _potong_kata_rapi(teks, maks_kar=48)
     kata = teks_bersih.split()
     for ukuran in range(ukuran_awal, ukuran_min - 1, -2):
         font = _muat_font_slide(ukuran, tebal=tebal)
@@ -2179,7 +3663,6 @@ def _gambar_teks_bungkus_kotak(
             baris_list.append(baris_aktif)
 
         if len(baris_list) <= maks_baris:
-            # Cek tiap baris muat lebar
             semua_muat = all(
                 (draw.textbbox((0, 0), b, font=font)[2] - draw.textbbox((0, 0), b, font=font)[0]) <= lebar_maks
                 for b in baris_list
@@ -2202,9 +3685,9 @@ def _ease_out_cubic(t: float) -> float:
 
 
 def _ease_out_back(t: float) -> float:
-    """Kurva spring overshoot halus agar kartu kata kunci terasa hidup seperti motion graphics pro."""
+    """Kurva spring overshoot halus agar elemen terasa hidup tanpa berlebihan."""
     t_clamp = max(0.0, min(1.0, t))
-    c1 = 1.35
+    c1 = 1.25
     c3 = c1 + 1.0
     return 1.0 + c3 * ((t_clamp - 1.0) ** 3) + c1 * ((t_clamp - 1.0) ** 2)
 
@@ -2218,314 +3701,493 @@ def _gambar_panah_kanan(draw, cx: int, cy: int, ukuran: int, warna: str) -> None
     )
 
 
+def _gambar_equalizer_pixel(draw, x1: int, y1: int, waktu_detik: float, gelap: bool = False) -> None:
+    """Menggambar pill visualizer suara bergaya Hi-Bit Pixel Art."""
+    lebar_eq = 148
+    tinggi_eq = 34
+    isi = "#131D31" if gelap else "#FFFFFF"
+    tepi = "#2DD4BF" if gelap else "#CBD5E1"
+    _gambar_pil_pixel(draw, (x1, y1, x1 + lebar_eq, y1 + tinggi_eq), isi, tepi, px=3)
+    draw.rectangle([x1 + 12, y1 + 12, x1 + 22, y1 + 22], fill="#EF4444")
+    mid_y = y1 + tinggi_eq // 2
+    for idx_bar in range(7):
+        bx = x1 + 36 + idx_bar * 14
+        amp = abs(math.sin(waktu_detik * (6.4 + idx_bar * 0.7) + idx_bar * 0.9))
+        sh = 3 + int(amp * 9)
+        w_bar = "#2DD4BF" if idx_bar % 2 == 0 else "#FBBF24"
+        draw.rectangle([bx, mid_y - sh, bx + 6, mid_y + sh], fill=w_bar)
+
+
+def _gambar_bintang_pixel(draw, cx: int, cy: int, fase: float, warna: str, ukuran: int = 6) -> None:
+    """Menggambar kilau bintang '+' piksel yang berkedip."""
+    if math.sin(fase) > 0.15:
+        draw.rectangle([cx - ukuran, cy - 2, cx + ukuran, cy + 2], fill=warna)
+        draw.rectangle([cx - 2, cy - ukuran, cx + 2, cy + ukuran], fill=warna)
+    else:
+        draw.rectangle([cx - 2, cy - 2, cx + 2, cy + 2], fill=warna)
+
+
+def _terapkan_transisi_hibit(frame_lalu, frame_baru, aksi_visual: str, t: float):
+    """Menerapkan transisi skrip (pixel_wipe / slide_push / cross_fade) antar beat video."""
+    eased = _ease_out_cubic(max(0.0, min(1.0, t)))
+    lebar, tinggi = frame_baru.size
+
+    if aksi_visual == "pixel_wipe":
+        hasil = frame_lalu.copy()
+        blok = 24
+        batas_x = int(lebar * eased)
+        kolom_penuh = (batas_x // blok) * blok
+        if kolom_penuh > 0:
+            potongan = frame_baru.crop((0, 0, kolom_penuh, tinggi))
+            hasil.paste(potongan, (0, 0))
+        draw = ImageDraw.Draw(hasil)
+        # Efek blok piksel bertangga di tepi sapuan agar terasa Hi-Bit
+        for y in range(0, tinggi, blok):
+            geser = blok if ((y // blok) % 2 == 0) else 0
+            bx = min(lebar - blok, max(0, kolom_penuh + geser))
+            if bx > 0 and bx + blok <= lebar:
+                kotak_baru = frame_baru.crop((bx, y, bx + blok, min(tinggi, y + blok)))
+                hasil.paste(kotak_baru, (bx, y))
+                draw.rectangle([bx, y, bx + 4, min(tinggi, y + blok)], fill="#2DD4BF")
+        return hasil
+
+    if aksi_visual == "slide_push":
+        geser = int(lebar * eased)
+        hasil = Image.new("RGB", (lebar, tinggi))
+        if geser < lebar:
+            hasil.paste(frame_lalu, (-geser, 0))
+        hasil.paste(frame_baru, (lebar - geser, 0))
+        return hasil
+
+    return Image.blend(frame_lalu, frame_baru, eased)
+
+
 def _render_frame_motion(
     latar_dasar,
-    logo_mini,
+    logo_light,
+    logo_dark,
     sprites_pixel: dict,
+    ikon_cache: dict,
     scene: dict,
     indeks_scene: int,
     total_scene: int,
     progres_scene: float,
     progres_total: float,
     waktu_detik: float,
+    sprite_ilustrasi: dict | None = None,
 ):
-    """Merender 1 frame motion grafis 960x540 30 FPS dengan animasi kaya & bebas tumpuk."""
+    """
+    Merender 1 frame video Hi-Bit Pixel 960x540 30 FPS dengan ilustrasi visual topik yang hidup
+    sesuai materi (jantung, fotosintesis, paru, DNA, otak, atom, dll.), 6 panggung berbeda, & HUD adaptif.
+    """
     frame = latar_dasar.copy()
     draw = ImageDraw.Draw(frame)
     lebar, tinggi = frame.size
+    sprite_ilustrasi = sprite_ilustrasi or {}
 
-    # Palet warna sesuai arahan visual pengguna
-    merah = "#EF233C"
-    kuning_lembut = "#FEF08A"
-    kuning_oranye = "#FBBF24"
-    oranye_lembut = "#FDBA74"
-    tinta_gelap = "#1E293B"
-    tinta_abu = "#475569"
+    panggung = scene.get("panggung", "stage_desk")
+    gelap = panggung in {"stage_hook", "stage_diagram", "stage_outro"}
 
-    # 1. Top bar: Logo mini kiri & indikator scene kanan
-    if logo_mini is not None:
-        frame.paste(logo_mini, (38, 16), logo_mini)
+    kobalt = "#2E45C8"
+    kobalt_terang = "#4563EB"
+    teal = "#0D7A75"
+    teal_cerah = "#2DD4BF"
+    merah = "#EF4444"
+    emas = "#FBBF24"
+    tinta_gelap = "#132238"
+    tinta_abu = "#4B5E77"
+    tinta_putih = "#F8FAFC"
+
+    # 1. Top HUD Bar (logo adaptif & counter scene piksel)
+    logo_pakai = logo_dark if (gelap and logo_dark is not None) else logo_light
+    if logo_pakai is not None:
+        frame.paste(logo_pakai, (36, 15), logo_pakai)
     else:
-        _gambar_teks_pas_kotak(draw, (38, 22), "StudyBuddy AI", 180, 20, 16, True, tinta_gelap)
+        _gambar_teks_pas_kotak(draw, (36, 20), "StudyBuddy AI", 180, 20, 16, True, tinta_putih if gelap else tinta_gelap)
 
-    teks_scene = f"{indeks_scene + 1:02d} / {total_scene:02d}"
-    draw.rounded_rectangle([lebar - 126, 18, lebar - 38, 48], radius=15, fill="#FFFFFF", outline="#E2E8F0", width=2)
-    font_nav = _muat_font_slide(14, tebal=True)
-    bbox_nav = draw.textbbox((0, 0), teks_scene, font=font_nav)
-    draw.text(
-        (lebar - 82 - (bbox_nav[2] - bbox_nav[0]) // 2, 24),
-        teks_scene,
-        fill=merah,
-        font=font_nav,
+    tahap_teks = str(scene.get("tahap", "MATERI"))[:12].upper()
+    teks_counter = f"{indeks_scene + 1:02d}/{total_scene:02d}"
+    _gambar_pil_pixel(
+        draw,
+        (lebar - 224, 16, lebar - 104, 46),
+        "#1E293B" if gelap else "#E0E7FF",
+        teal_cerah if gelap else kobalt,
+        px=3,
+    )
+    _gambar_teks_tengah(
+        draw,
+        lebar - 164,
+        22,
+        tahap_teks,
+        104,
+        12,
+        10,
+        True,
+        teal_cerah if gelap else kobalt,
+    )
+    _gambar_pil_pixel(
+        draw,
+        (lebar - 98, 16, lebar - 36, 46),
+        kobalt_terang if gelap else "#FFFFFF",
+        "#F8FAFC" if gelap else tinta_gelap,
+        px=3,
+    )
+    _gambar_teks_tengah(
+        draw,
+        lebar - 67,
+        22,
+        teks_counter,
+        52,
+        13,
+        10,
+        True,
+        "#FFFFFF" if gelap else tinta_gelap,
     )
 
-    # 2. Zona kiri (x=34..326): Efek grafis kuning-oranye + Maskot 16-bit bicara/berkedip + Equalizer
-    pusat_x, pusat_y = 180, 264
-    denyut = int(6 * math.sin(waktu_detik * 3.2))
-    draw.ellipse(
-        [pusat_x - 98 - denyut, pusat_y - 98 - denyut, pusat_x + 98 + denyut, pusat_y + 98 + denyut],
-        fill=kuning_lembut,
+    # Pilih sprite maskot, ikon, & visual materi sesuai beat
+    pose_dasar = int(scene.get("pose", 0)) % 4
+    pose_aktif = pose_dasar if int(waktu_detik * 2.2) % 3 != 0 else 0
+    mulut_terbuka = (int(waktu_detik * 8.0) % 3 == 1) and (0.04 < progres_scene < 0.96)
+    berkedip = (waktu_detik % 3.1) > 2.95
+    syal_frame = int(waktu_detik * 4.5) % 2
+    sprite_full = sprites_pixel.get((pose_aktif, mulut_terbuka, berkedip, syal_frame)) or sprites_pixel[(0, False, False, 0)]
+
+    ikon_nama = scene.get("ikon_pixel", "book")
+    ikon_sprite = ikon_cache.get(ikon_nama) or ikon_cache.get("book")
+    visual_materi = scene.get("visual_materi") or _pilih_visual_materi_dari_teks(
+        f"{scene.get('kata_kunci_utama', '')} {' '.join(scene.get('daftar_chip', []))} {scene.get('narasi', '')}"
     )
-    draw.ellipse(
-        [pusat_x - 72 + denyut // 2, pusat_y - 72 + denyut // 2, pusat_x + 72 - denyut // 2, pusat_y + 72 - denyut // 2],
-        fill=oranye_lembut,
-    )
 
-    # Partikel geometris mengambang halus (kotak kuning, lingkaran merah, & bintang '+')
-    sudut_p = waktu_detik * 1.5
-    p1_x = pusat_x - 108 + int(8 * math.cos(sudut_p))
-    p1_y = pusat_y - 110 + int(8 * math.sin(sudut_p))
-    draw.rounded_rectangle([p1_x, p1_y, p1_x + 18, p1_y + 18], radius=5, fill=kuning_oranye)
-    p2_x = pusat_x + 96 + int(7 * math.sin(sudut_p + 1.2))
-    p2_y = pusat_y + 74 + int(7 * math.cos(sudut_p + 1.2))
-    draw.ellipse([p2_x, p2_y, p2_x + 16, p2_y + 16], fill=merah)
-    p3_x = pusat_x + 98 + int(6 * math.cos(sudut_p * 1.3))
-    p3_y = pusat_y - 96 + int(6 * math.sin(sudut_p * 1.3))
-    draw.rounded_rectangle([p3_x - 7, p3_y - 2, p3_x + 7, p3_y + 2], radius=1, fill=kuning_oranye)
-    draw.rounded_rectangle([p3_x - 2, p3_y - 7, p3_x + 2, p3_y + 7], radius=1, fill=kuning_oranye)
-
-    # Animasi mantul, berkedip, dan bicara pada karakter 16-bit
-    pose_dasar = scene.get("pose", 0) % 4
-    pose_aktif = pose_dasar if int(waktu_detik * 2.0) % 2 == 1 else (0 if int(waktu_detik * 2.0) % 3 == 0 else pose_dasar)
-    mulut_terbuka = (int(waktu_detik * 7.5) % 3 == 1) and (0.04 < progres_scene < 0.96)
-    berkedip = (waktu_detik % 3.2) > 3.04
-    sprite = sprites_pixel.get((pose_aktif, mulut_terbuka, berkedip)) or sprites_pixel[(0, False, False)]
-
-    gelombang = math.sin(waktu_detik * 4.5)
-    lompat_y = int(7 * gelombang)
-    bay_w = int(56 - 6 * gelombang)
-    draw.ellipse([pusat_x - bay_w, pusat_y + 106, pusat_x + bay_w, pusat_y + 120], fill="#E7DCC9")
-    sx = pusat_x - sprite.width // 2
-    sy = pusat_y - sprite.height // 2 - 8 + lompat_y
-    frame.paste(sprite, (sx, sy), sprite)
-
-    # Equalizer gelombang suara animasi di bawah maskot
-    eq_x1, eq_y1, eq_x2, eq_y2 = 104, 404, 256, 442
-    draw.rounded_rectangle([eq_x1, eq_y1, eq_x2, eq_y2], radius=19, fill="#FFFFFF", outline="#EFE6D5", width=2)
-    draw.ellipse([eq_x1 + 14, eq_y1 + 14, eq_x1 + 24, eq_y1 + 24], fill=merah)
-    mid_eq_y = (eq_y1 + eq_y2) // 2
-    for idx_bar in range(7):
-        bx = eq_x1 + 40 + idx_bar * 15
-        amp = abs(math.sin(waktu_detik * (6.2 + idx_bar * 0.7) + idx_bar * 0.85))
-        setengah_h = 4 + int(amp * 10)
-        warna_bar = merah if idx_bar % 2 == 0 else kuning_oranye
-        draw.rounded_rectangle([bx, mid_eq_y - setengah_h, bx + 6, mid_eq_y + setengah_h], radius=3, fill=warna_bar)
-
-    # 3. Zona kanan (x=348..922): 4 variasi layout UI modern bersih
     masuk = _ease_out_back(min(1.0, progres_scene / 0.22))
-    geser_y = int((1.0 - masuk) * 28)
-    layout = scene.get("layout", "kartu")
+    geser_y = int((1.0 - masuk) * 24)
+    gelombang = math.sin(waktu_detik * 4.4)
+    lompat_y = int(6 * gelombang)
     daftar_chip = scene.get("daftar_chip", [])[:3]
 
-    if layout == "hp":
-        # Mockup HP modern bersih
-        hp_x1, hp_y1, hp_x2, hp_y2 = 445, 70 + geser_y, 825, 464 + geser_y
-        draw.rounded_rectangle([hp_x1 + 8, hp_y1 + 10, hp_x2 + 8, hp_y2 + 10], radius=34, fill="#E5DEC9")
-        draw.rounded_rectangle([hp_x1, hp_y1, hp_x2, hp_y2], radius=34, fill="#18181B", outline="#3F3F46", width=3)
-        layar_x1, layar_y1, layar_x2, layar_y2 = hp_x1 + 12, hp_y1 + 12, hp_x2 - 12, hp_y2 - 12
-        draw.rounded_rectangle([layar_x1, layar_y1, layar_x2, layar_y2], radius=24, fill="#FFFFFF")
-        draw.rounded_rectangle([hp_x1 + 135, layar_y1 + 8, hp_x2 - 135, layar_y1 + 21], radius=6, fill="#18181B")
+    # 2. Enam Panggung Visual dengan Ilustrasi Materi Hidup Sebagai Pusat Perhatian
+    if panggung == "stage_hook":
+        # PANGGUNG 1: Viewport Ilustrasi Topik Hidup (KIRI) + Headline Hook & Pil (KANAN)
+        for idx_b, (bx, by, warna_b) in enumerate(((118, 66, emas), (432, 62, teal_cerah), (866, 86, emas))):
+            _gambar_bintang_pixel(draw, bx, by, waktu_detik * 3.0 + idx_b * 1.1, warna_b, ukuran=5)
+        awan_x = (80 + int(waktu_detik * 14)) % (lebar + 120) - 100
+        draw.rectangle([awan_x, 126, awan_x + 88, 146], fill="#243B67")
+        draw.rectangle([awan_x + 18, 114, awan_x + 68, 128], fill="#243B67")
 
-        pad_x = layar_x1 + 22
-        lebar_dalam = (layar_x2 - layar_x1) - 44
-
-        draw.rounded_rectangle([pad_x, layar_y1 + 34, pad_x + 154, layar_y1 + 58], radius=12, fill=kuning_lembut)
-        _gambar_teks_pas_kotak(draw, (pad_x + 12, layar_y1 + 38), scene["label_atas"], 130, 12, 10, True, "#9A3412")
-
-        h_utama = _gambar_teks_pas_kotak(
-            draw, (pad_x, layar_y1 + 70), scene["kata_kunci_utama"], lebar_dalam, 28, 18, True, merah
+        # Viewport ilustrasi materi besar di kiri
+        _gambar_kotak_pixel(draw, (42, 74 + geser_y, 396, 404 + geser_y), "#07131E", teal_cerah, shadow="#050914", px=4)
+        _gambar_pil_pixel(draw, (58, 88 + geser_y, 212, 114 + geser_y), "#102C2E", teal_cerah, px=2)
+        _gambar_teks_tengah(draw, 135, 93 + geser_y, "VISUAL MATERI", 136, 11, 10, True, teal_cerah)
+        _gambar_ilustrasi_materi_animasi(
+            frame,
+            draw,
+            visual_materi,
+            (52, 118 + geser_y, 386, 394 + geser_y),
+            waktu_detik,
+            progres_scene,
+            sprite_ilustrasi,
+            gelap=True,
         )
-        garis_w = int(min(140, lebar_dalam) * _ease_out_cubic(min(1.0, progres_scene / 0.32)))
-        y_garis = layar_y1 + 70 + h_utama + 12
-        draw.rounded_rectangle([pad_x, y_garis, pad_x + max(16, garis_w), y_garis + 5], radius=3, fill=kuning_oranye)
+        _gambar_pil_pixel(draw, (42, 418, 396, 456), "#19294A", emas, px=3)
+        _gambar_teks_tengah(draw, 219, 427, scene["label_atas"], 320, 15, 11, True, emas)
 
-        y_kartu = y_garis + 20
-        for idx_c, chip_teks in enumerate(daftar_chip):
+        # Headline & 3 pil kunci di kanan
+        _gambar_kotak_pixel(draw, (418, 74 + geser_y, 920, 166 + geser_y), "#131D31", emas, shadow="#050914", highlight="#263754", px=4)
+        _gambar_teks_pas_kotak(draw, (440, 92 + geser_y), scene["kata_kunci_utama"], 456, 32, 18, True, "#FFFFFF")
+        gw = int(200 * _ease_out_cubic(min(1.0, progres_scene / 0.30)))
+        draw.rectangle([440, 142 + geser_y, 440 + max(18, gw), 148 + geser_y], fill=teal_cerah)
+
+        yc = 184
+        for idx_c, chip in enumerate(daftar_chip):
+            ambang = 0.14 + idx_c * 0.14
+            if progres_scene < ambang:
+                yc += 46
+                continue
+            muncul = _ease_out_back((progres_scene - ambang) / 0.14)
+            gx = int((1.0 - muncul) * 20)
+            _gambar_pil_pixel(draw, (418 + gx, yc, 920 + gx, yc + 38), "#1E2F52", teal_cerah if idx_c != 1 else emas, px=3)
+            draw.rectangle([434 + gx, yc + 11, 448 + gx, yc + 27], fill=emas if idx_c == 1 else teal_cerah)
+            _gambar_teks_pas_kotak(draw, (462 + gx, yc + 9), chip, 440, 16, 12, True, "#F8FAFC")
+            yc += 46
+
+        maskot_kecil = sprite_full.resize((int(sprite_full.width * 0.82), int(sprite_full.height * 0.82)), Image.Resampling.NEAREST)
+        mx = 548 - maskot_kecil.width // 2
+        my = 324 + lompat_y // 2
+        draw.rectangle([504, 462, 592, 470], fill="#050914")
+        frame.paste(maskot_kecil, (mx, my), maskot_kecil)
+        _gambar_equalizer_pixel(draw, 650, 396, waktu_detik, gelap=True)
+
+    elif panggung == "stage_desk":
+        # PANGGUNG 2: Panggung Visual Materi Besar di KIRI + Poin Terhubung & Maskot Menunjuk di KANAN
+        kx1, ky1, kx2, ky2 = 38, 68 + geser_y, 504, 418 + geser_y
+        _gambar_kotak_pixel(draw, (kx1, ky1, kx2, ky2), "#FFFFFF", tinta_gelap, shadow="#DFD3BF", highlight="#E2E8F0", px=4)
+        _gambar_pil_pixel(draw, (kx1 + 16, ky1 + 16, kx1 + 178, ky1 + 42), "#FEF3C7", "#D97706", px=2)
+        _gambar_teks_pas_kotak(draw, (kx1 + 26, ky1 + 21), scene["label_atas"], 140, 12, 10, True, "#92400E")
+        _gambar_teks_pas_kotak(draw, (kx1 + 188, ky1 + 17), scene["kata_kunci_utama"], (kx2 - kx1) - 206, 22, 14, True, kobalt)
+
+        # Kanvas gelap kontras untuk animasi ilustrasi topik
+        vx1, vy1, vx2, vy2 = kx1 + 14, ky1 + 54, kx2 - 14, ky2 - 14
+        _gambar_kotak_pixel(draw, (vx1, vy1, vx2, vy2), "#0B1120", kobalt, px=3)
+        _gambar_ilustrasi_materi_animasi(
+            frame,
+            draw,
+            visual_materi,
+            (vx1 + 8, vy1 + 8, vx2 - 8, vy2 - 8),
+            waktu_detik,
+            progres_scene,
+            sprite_ilustrasi,
+            gelap=True,
+        )
+
+        # Zona kanan: 3 callout strip kompak dengan garis penunjuk ke arah visual + Maskot menunjuk
+        yc = 72
+        for idx_c, chip in enumerate(daftar_chip):
             ambang = 0.14 + idx_c * 0.15
             if progres_scene < ambang:
+                yc += 58
                 continue
-            muncul = _ease_out_back((progres_scene - ambang) / 0.15)
-            geser_x = int((1.0 - muncul) * 20)
-            draw.rounded_rectangle(
-                [pad_x + geser_x, y_kartu, layar_x2 - 22 + geser_x, y_kartu + 52],
-                radius=12,
-                fill="#FDF7EC",
-                outline="#FDE68A",
-                width=2,
-            )
-            draw.ellipse([pad_x + 12 + geser_x, y_kartu + 16, pad_x + 32 + geser_x, y_kartu + 36], fill=merah)
-            font_num = _muat_font_slide(12, tebal=True)
-            draw.text((pad_x + 18 + geser_x, y_kartu + 18), str(idx_c + 1), fill="#FFFFFF", font=font_num)
-            _gambar_teks_pas_kotak(
-                draw,
-                (pad_x + 42 + geser_x, y_kartu + 15),
-                chip_teks,
-                lebar_dalam - 54,
-                18,
-                13,
-                True,
-                tinta_gelap,
-            )
-            y_kartu += 62
+            m = _ease_out_back((progres_scene - ambang) / 0.15)
+            gx = int((1.0 - m) * 18)
+            draw.rectangle([504, yc + 22, 526 + gx, yc + 26], fill=kobalt if idx_c % 2 == 0 else teal)
+            _gambar_kotak_pixel(draw, (526 + gx, yc, 922 + gx, yc + 48), "#FFFFFF", tinta_gelap, shadow="#DFD3BF", px=3)
+            draw.rectangle([540 + gx, yc + 14, 554 + gx, yc + 34], fill=kobalt if idx_c % 2 == 0 else teal)
+            _gambar_teks_pas_kotak(draw, (566 + gx, yc + 13), chip, 338, 17, 12, True, tinta_gelap)
+            yc += 58
 
-    elif layout == "banding":
-        # Layout Perbandingan 2-Kolom Modern + Connector
-        hx1, hy1, hx2, hy2 = 348, 72 + geser_y, 922, 184 + geser_y
-        draw.rounded_rectangle([hx1 + 8, hy1 + 9, hx2 + 8, hy2 + 9], radius=22, fill="#E7DCC9")
-        draw.rounded_rectangle([hx1, hy1, hx2, hy2], radius=22, fill="#FFFFFF", outline="#EFE6D5", width=2)
-        draw.rounded_rectangle([hx1 + 26, hy1 + 16, hx1 + 110, hy1 + 22], radius=3, fill=merah)
-        draw.rounded_rectangle([hx1 + 116, hy1 + 16, hx1 + 170, hy1 + 22], radius=3, fill=kuning_oranye)
+        mx = 696 - sprite_full.width // 2
+        my = 276 + lompat_y
+        draw.rectangle([696 - 52, 412, 696 + 52, 420], fill="#78350F")
+        frame.paste(sprite_full, (mx, my), sprite_full)
+        _gambar_equalizer_pixel(draw, 766, 384, waktu_detik, gelap=False)
 
-        draw.rounded_rectangle([hx1 + 26, hy1 + 32, hx1 + 210, hy1 + 56], radius=12, fill=kuning_lembut)
-        _gambar_teks_pas_kotak(draw, (hx1 + 38, hy1 + 36), scene["label_atas"], 160, 13, 10, True, "#9A3412")
-        h_utama = _gambar_teks_pas_kotak(
-            draw, (hx1 + 26, hy1 + 64), scene["kata_kunci_utama"], (hx2 - hx1) - 52, 30, 18, True, merah
+    elif panggung == "stage_phone":
+        # PANGGUNG 3: Langkah Poin & Maskot di KIRI + Layar Showcase Visual Hidup di KANAN
+        _gambar_kotak_pixel(draw, (38, 68 + geser_y, 444, 152 + geser_y), "#FFFFFF", kobalt, shadow="#CBD5E1", px=4)
+        _gambar_pil_pixel(draw, (54, 80 + geser_y, 214, 106 + geser_y), "#E6F5F4", teal, px=2)
+        _gambar_teks_pas_kotak(draw, (64, 85 + geser_y), scene["label_atas"], 136, 12, 10, True, teal)
+        _gambar_teks_pas_kotak(draw, (54, 112 + geser_y), scene["kata_kunci_utama"], 372, 24, 15, True, tinta_gelap)
+
+        yc = 166
+        for idx_c, chip in enumerate(daftar_chip):
+            ambang = 0.14 + idx_c * 0.15
+            if progres_scene < ambang:
+                yc += 56
+                continue
+            m = _ease_out_back((progres_scene - ambang) / 0.15)
+            gx = int((1.0 - m) * 20)
+            _gambar_kotak_pixel(draw, (38 + gx, yc, 444 + gx, yc + 48), "#FFFFFF", "#CBD5E1", shadow="#CBD5E1", px=3)
+            _gambar_pil_pixel(draw, (50 + gx, yc + 11, 78 + gx, yc + 37), kobalt if idx_c != 1 else teal, None, px=2)
+            _gambar_teks_tengah(draw, 64 + gx, yc + 15, str(idx_c + 1), 22, 13, 11, True, "#FFFFFF")
+            _gambar_teks_pas_kotak(draw, (90 + gx, yc + 14), chip, 336, 17, 12, True, tinta_gelap)
+            yc += 56
+
+        maskot_s = sprite_full.resize((int(sprite_full.width * 0.78), int(sprite_full.height * 0.78)), Image.Resampling.NEAREST)
+        draw.rectangle([90, 464, 182, 472], fill="#CBD5E1")
+        frame.paste(maskot_s, (136 - maskot_s.width // 2, 338 + lompat_y // 2), maskot_s)
+        _gambar_equalizer_pixel(draw, 224, 412, waktu_detik, gelap=False)
+
+        # Layar Monitor Reels Hi-Bit di Kanan menampilkan ilustrasi topik secara besar
+        hp_x1, hp_y1, hp_x2, hp_y2 = 464, 66 + geser_y, 920, 466 + geser_y
+        _gambar_kotak_pixel(draw, (hp_x1, hp_y1, hp_x2, hp_y2), "#0F172A", "#334155", shadow="#CBD5E1", px=5)
+        lx1, ly1, lx2, ly2 = hp_x1 + 14, hp_y1 + 14, hp_x2 - 14, hp_y2 - 14
+        _gambar_kotak_pixel(draw, (lx1, ly1, lx2, ly2), "#0B1120", teal_cerah, px=3)
+        draw.rectangle([hp_x1 + 165, ly1 + 6, hp_x2 - 165, ly1 + 17], fill="#0F172A")
+        _gambar_pil_pixel(draw, (lx1 + 16, ly1 + 22, lx1 + 190, ly1 + 48), "#102C2E", teal_cerah, px=2)
+        _gambar_teks_tengah(draw, lx1 + 103, ly1 + 27, "SIMULASI VISUAL", 156, 11, 10, True, teal_cerah)
+        _gambar_ilustrasi_materi_animasi(
+            frame,
+            draw,
+            visual_materi,
+            (lx1 + 16, ly1 + 54, lx2 - 16, ly2 - 14),
+            waktu_detik,
+            progres_scene,
+            sprite_ilustrasi,
+            gelap=True,
         )
-        garis_w = int(180 * _ease_out_cubic(min(1.0, progres_scene / 0.30)))
-        draw.rounded_rectangle(
-            [hx1 + 26, hy1 + 64 + h_utama + 8, hx1 + 26 + max(18, garis_w), hy1 + 64 + h_utama + 13],
-            radius=3,
-            fill=kuning_oranye,
-        )
 
-        # Dua kartu perbandingan sejajar
-        kol_y1, kol_y2 = 200, 390
-        kartu_kiri_tampil = progres_scene >= 0.12
-        kartu_kanan_tampil = progres_scene >= 0.28
+    elif panggung == "stage_versus":
+        # PANGGUNG 4: Split-Screen 50/50 penuh dengan badge topik visual di header & VS di tengah
+        _gambar_kotak_pixel(draw, (44, 66 + geser_y, 916, 148 + geser_y), "#FFFFFF", tinta_gelap, shadow="#CBD5E1", px=4)
+        spr_v = sprite_ilustrasi.get(visual_materi) or ikon_sprite
+        if spr_v is not None:
+            spr_vk = spr_v.resize((54, 54), Image.Resampling.NEAREST)
+            frame.paste(spr_vk, (62, 80 + geser_y), spr_vk)
+        _gambar_pil_pixel(draw, (132, 78 + geser_y, 290, 104 + geser_y), "#E0E7FF", kobalt, px=3)
+        _gambar_teks_pas_kotak(draw, (144, 83 + geser_y), scene["label_atas"], 134, 12, 10, True, kobalt)
+        _gambar_teks_pas_kotak(draw, (132, 108 + geser_y), scene["kata_kunci_utama"], 760, 28, 18, True, tinta_gelap)
 
-        if kartu_kiri_tampil:
-            m1 = _ease_out_back((progres_scene - 0.12) / 0.16)
-            gy1 = int((1.0 - m1) * 20)
-            kx1, kx2 = 348, 622
-            draw.rounded_rectangle([kx1 + 7, kol_y1 + gy1 + 8, kx2 + 7, kol_y2 + gy1 + 8], radius=20, fill="#E7DCC9")
-            draw.rounded_rectangle([kx1, kol_y1 + gy1, kx2, kol_y2 + gy1], radius=20, fill="#FFFFFF", outline="#EFE6D5", width=2)
-            draw.rounded_rectangle([kx1 + 22, kol_y1 + gy1 + 22, kx1 + 70, kol_y1 + gy1 + 48], radius=13, fill=merah)
-            _gambar_teks_pas_kotak(draw, (kx1 + 36, kol_y1 + gy1 + 26), "01", 32, 14, 12, True, "#FFFFFF")
+        # Kartu Kiri (01)
+        if progres_scene >= 0.08:
+            m1 = _ease_out_back((progres_scene - 0.08) / 0.16)
+            gy1 = int((1.0 - m1) * 18)
+            _gambar_kotak_pixel(draw, (44, 170 + gy1, 444, 370 + gy1), "#FFFFFF", kobalt, shadow="#CBD5E1", px=4)
+            draw.rectangle([48, 174 + gy1, 440, 220 + gy1], fill=kobalt)
+            _gambar_teks_pas_kotak(draw, (68, 185 + gy1), "01  ·  SISI PERTAMA", 340, 16, 13, True, "#FFFFFF")
             _gambar_teks_bungkus_kotak(
                 draw,
-                (kx1 + 22, kol_y1 + gy1 + 68),
-                daftar_chip[0] if daftar_chip else "POIN SATU",
-                (kx2 - kx1) - 44,
-                24,
+                (68, 244 + gy1),
+                daftar_chip[0] if daftar_chip else "POIN UTAMA",
+                344,
+                26,
                 16,
                 True,
                 tinta_gelap,
-                maks_baris=2,
+                maks_baris=3,
             )
-            draw.rounded_rectangle([kx1 + 22, kol_y2 + gy1 - 22, kx2 - 22, kol_y2 + gy1 - 16], radius=3, fill=kuning_lembut)
+            draw.rectangle([68, 344 + gy1, 420, 352 + gy1], fill="#DBEAFE")
 
-        if kartu_kanan_tampil:
-            m2 = _ease_out_back((progres_scene - 0.28) / 0.16)
-            gy2 = int((1.0 - m2) * 20)
-            kx1, kx2 = 648, 922
-            draw.rounded_rectangle([kx1 + 7, kol_y1 + gy2 + 8, kx2 + 7, kol_y2 + gy2 + 8], radius=20, fill="#E7DCC9")
-            draw.rounded_rectangle([kx1, kol_y1 + gy2, kx2, kol_y2 + gy2], radius=20, fill="#FFFFFF", outline="#EFE6D5", width=2)
-            draw.rounded_rectangle([kx1 + 22, kol_y1 + gy2 + 22, kx1 + 70, kol_y1 + gy2 + 48], radius=13, fill=kuning_oranye)
-            _gambar_teks_pas_kotak(draw, (kx1 + 36, kol_y1 + gy2 + 26), "02", 32, 14, 12, True, "#FFFFFF")
+        # Kartu Kanan (02)
+        if progres_scene >= 0.22:
+            m2 = _ease_out_back((progres_scene - 0.22) / 0.16)
+            gy2 = int((1.0 - m2) * 18)
+            _gambar_kotak_pixel(draw, (516, 170 + gy2, 916, 370 + gy2), "#FFFFFF", teal, shadow="#A7F3D0", px=4)
+            draw.rectangle([520, 174 + gy2, 912, 220 + gy2], fill=teal)
+            _gambar_teks_pas_kotak(draw, (540, 185 + gy2), "02  ·  SISI KEDUA", 340, 16, 13, True, "#FFFFFF")
             _gambar_teks_bungkus_kotak(
                 draw,
-                (kx1 + 22, kol_y1 + gy2 + 68),
-                daftar_chip[1] if len(daftar_chip) > 1 else "POIN DUA",
-                (kx2 - kx1) - 44,
-                24,
+                (540, 244 + gy2),
+                daftar_chip[1] if len(daftar_chip) > 1 else "SISI PEMBANDING",
+                344,
+                26,
                 16,
                 True,
                 tinta_gelap,
-                maks_baris=2,
+                maks_baris=3,
             )
-            draw.rounded_rectangle([kx1 + 22, kol_y2 + gy2 - 22, kx2 - 22, kol_y2 + gy2 - 16], radius=3, fill="#FEE2E2")
+            draw.rectangle([540, 344 + gy2, 892, 352 + gy2], fill="#CCFBF1")
 
-            # Lencana panah penghubung di tengah
-            draw.ellipse([616, 276, 654, 314], fill=kuning_oranye, outline="#FFFFFF", width=3)
-            _gambar_panah_kanan(draw, 635, 295, 7, merah)
+            pulse = int(3 * math.sin(waktu_detik * 5.0))
+            _gambar_kotak_pixel(draw, (446 - pulse, 238 - pulse, 514 + pulse, 302 + pulse), emas, tinta_gelap, px=4)
+            _gambar_teks_tengah(draw, 480, 256, "VS", 52, 24, 18, True, tinta_gelap)
 
-        if len(daftar_chip) >= 3 and progres_scene >= 0.44:
-            m3 = _ease_out_back((progres_scene - 0.44) / 0.16)
+        # Bar sintesis bawah + avatar mini maskot
+        if progres_scene >= 0.38:
+            m3 = _ease_out_back((progres_scene - 0.38) / 0.16)
             gy3 = int((1.0 - m3) * 16)
-            draw.rounded_rectangle([355, 412 + gy3, 928, 464 + gy3], radius=16, fill="#E7DCC9")
-            draw.rounded_rectangle([348, 406 + gy3, 922, 458 + gy3], radius=16, fill="#FFFFFF", outline="#FDE68A", width=2)
-            draw.ellipse([368, 424 + gy3, 384, 440 + gy3], fill=merah)
-            _gambar_teks_pas_kotak(draw, (398, 420 + gy3), daftar_chip[2], 500, 20, 14, True, tinta_gelap)
+            teks_bawah = daftar_chip[2] if len(daftar_chip) >= 3 else "Bandingkan keduanya agar tidak tertukar saat ujian"
+            _gambar_kotak_pixel(draw, (44, 392 + gy3, 916, 464 + gy3), "#132238", emas, px=4)
+            _gambar_pil_pixel(draw, (64, 410 + gy3, 176, 446 + gy3), emas, None, px=3)
+            _gambar_teks_tengah(draw, 120, 417 + gy3, "INTINYA", 94, 14, 11, True, tinta_gelap)
+            _gambar_teks_pas_kotak(draw, (194, 415 + gy3), teks_bawah, 636, 20, 14, True, "#F8FAFC")
+            mini_m = sprite_full.resize((68, 68), Image.Resampling.NEAREST)
+            frame.paste(mini_m, (838, 392 + gy3), mini_m)
+
+    elif panggung == "stage_diagram":
+        # PANGGUNG 5: Alur 3-Node Blueprint Gelap dengan Pulsa Energi Pixel Bergerak + Sprite Topik
+        _gambar_kotak_pixel(draw, (44, 64 + geser_y, 916, 152 + geser_y), "#131D31", teal_cerah, shadow="#050914", px=4)
+        spr_d = sprite_ilustrasi.get(visual_materi) or ikon_sprite
+        if spr_d is not None:
+            spr_dk = spr_d.resize((54, 54), Image.Resampling.NEAREST)
+            frame.paste(spr_dk, (64, 80 + geser_y), spr_dk)
+        _gambar_pil_pixel(draw, (134, 76 + geser_y, 300, 104 + geser_y), "#102C2E", teal_cerah, px=3)
+        _gambar_teks_pas_kotak(draw, (148, 82 + geser_y), scene["label_atas"], 140, 12, 10, True, teal_cerah)
+        _gambar_teks_pas_kotak(draw, (134, 108 + geser_y), scene["kata_kunci_utama"], 760, 28, 18, True, "#FFFFFF")
+
+        y_jalur = 286
+        draw.rectangle([290, y_jalur - 4, 358, y_jalur + 4], fill="#263754")
+        draw.rectangle([602, y_jalur - 4, 670, y_jalur + 4], fill="#263754")
+        pos_pulsa = (progres_scene * 2.2) % 1.0
+        px_1 = 294 + int(pos_pulsa * 56)
+        px_2 = 606 + int(pos_pulsa * 56)
+        draw.rectangle([px_1, y_jalur - 6, px_1 + 12, y_jalur + 6], fill=emas)
+        draw.rectangle([px_2, y_jalur - 6, px_2 + 12, y_jalur + 6], fill=teal_cerah)
+
+        posisi_node = [(44, 294), (355, 605), (666, 916)]
+        warna_node = [kobalt_terang, emas, teal_cerah]
+        for idx_n, (nx1, nx2) in enumerate(posisi_node):
+            ambang = 0.08 + idx_n * 0.16
+            if progres_scene < ambang:
+                continue
+            m = _ease_out_back((progres_scene - ambang) / 0.16)
+            ny_o = int((1.0 - m) * 20)
+            w_aksen = warna_node[idx_n]
+            _gambar_kotak_pixel(draw, (nx1, 190 + ny_o, nx2, 384 + ny_o), "#131D31", w_aksen, shadow="#050914", px=4)
+            draw.rectangle([nx1 + 16, 206 + ny_o, nx2 - 16, 212 + ny_o], fill=w_aksen)
+            _gambar_pil_pixel(draw, (nx1 + 20, 224 + ny_o, nx1 + 88, 254 + ny_o), w_aksen, None, px=3)
+            _gambar_teks_tengah(draw, nx1 + 54, 230 + ny_o, f"0{idx_n + 1}", 54, 15, 12, True, "#0B1120")
+            teks_n = daftar_chip[idx_n] if idx_n < len(daftar_chip) else f"Tahap {idx_n + 1}"
+            _gambar_teks_bungkus_kotak(draw, (nx1 + 20, 272 + ny_o), teks_n, (nx2 - nx1) - 40, 22, 14, True, "#F8FAFC", maks_baris=3)
+
+        _gambar_pil_pixel(draw, (44, 412, 742, 456), "#1A2740", "#263754", px=3)
+        _gambar_teks_pas_kotak(draw, (64, 424), "Ikuti urutan 01 -> 02 -> 03 agar alur konsep langsung nempel.", 510, 15, 11, False, "#CBD5E1")
+        _gambar_equalizer_pixel(draw, 588, 417, waktu_detik, gelap=True)
+        mini_m = sprite_full.resize((96, 96), Image.Resampling.NEAREST)
+        frame.paste(mini_m, (804, 384 + lompat_y // 2), mini_m)
 
     else:
-        # Layout Kartu Putih Modern (Cover, Kartu, Outro)
-        kx1, ky1, kx2, ky2 = 348, 74 + geser_y, 922, 464 + geser_y
-        draw.rounded_rectangle([kx1 + 8, ky1 + 10, kx2 + 8, ky2 + 10], radius=22, fill="#E7DCC9")
-        draw.rounded_rectangle([kx1, ky1, kx2, ky2], radius=22, fill="#FFFFFF", outline="#EFE6D5", width=2)
-        draw.rounded_rectangle([kx1 + 28, ky1 + 18, kx1 + 114, ky1 + 24], radius=3, fill=merah)
-        draw.rounded_rectangle([kx1 + 120, ky1 + 18, kx1 + 178, ky1 + 24], radius=3, fill=kuning_oranye)
+        # PANGGUNG 6: stage_outro — Perayaan Level-Up RPG dengan konfeti piksel jatuh
+        warna_konfeti = (emas, teal_cerah, merah, "#F8FAFC")
+        for idx_k in range(16):
+            kx = (idx_k * 61 + int(math.sin(waktu_detik * 2 + idx_k) * 14)) % (lebar - 24) + 12
+            ky = (idx_k * 37 + int(waktu_detik * (64 + (idx_k % 3) * 20))) % 410 + 54
+            draw.rectangle([kx, ky, kx + 8, ky + 8], fill=warna_konfeti[idx_k % len(warna_konfeti)])
+        for idx_b, (bx, by) in enumerate(((88, 92), (296, 118), (866, 86))):
+            _gambar_bintang_pixel(draw, bx, by, waktu_detik * 3.5 + idx_b, emas, 7)
 
-        if layout in {"cover", "outro"}:
-            # Aksen geometris pojok kanan atas yang aman dan tidak menyentuh teks
-            draw.ellipse([kx2 - 72, ky1 + 20, kx2 - 24, ky1 + 68], fill=kuning_lembut)
-            draw.ellipse([kx2 - 52, ky1 + 36, kx2 - 22, ky1 + 66], fill=oranye_lembut)
-            draw.ellipse([kx2 - 82, ky1 + 56, kx2 - 66, ky1 + 72], fill=merah)
+        ikon_tutup = ikon_cache.get("trophy") or ikon_sprite
+        if ikon_tutup is not None:
+            ix = 186 - ikon_tutup.width // 2
+            iy = 112 + int(6 * math.sin(waktu_detik * 3.6))
+            _gambar_kotak_pixel(draw, (ix - 12, iy - 12, ix + ikon_tutup.width + 12, iy + ikon_tutup.height + 12), "#1E2F52", emas, px=4)
+            frame.paste(ikon_tutup, (ix, iy), ikon_tutup)
 
-        pad_x = kx1 + 30
-        lebar_dalam = (kx2 - kx1) - 60
+        draw.rectangle([130, 444, 244, 452], fill="#050914")
+        frame.paste(sprite_full, (186 - sprite_full.width // 2, 240 + int(8 * math.sin(waktu_detik * 5.2))), sprite_full)
+        _gambar_equalizer_pixel(draw, 112, 434, waktu_detik, gelap=True)
 
-        draw.rounded_rectangle([pad_x, ky1 + 38, pad_x + 190, ky1 + 66], radius=14, fill=kuning_lembut)
-        _gambar_teks_pas_kotak(draw, (pad_x + 14, ky1 + 43), scene["label_atas"], 162, 14, 11, True, "#9A3412")
+        kx1, ky1, kx2, ky2 = 344, 78 + geser_y, 916, 464 + geser_y
+        _gambar_kotak_pixel(draw, (kx1, ky1, kx2, ky2), "#131D31", emas, shadow="#050914", highlight="#FDE68A", px=5)
+        _gambar_pil_pixel(draw, (kx1 + 26, ky1 + 24, kx1 + 196, ky1 + 56), emas, None, px=3)
+        _gambar_teks_tengah(draw, kx1 + 111, ky1 + 31, "LEVEL UP!", 150, 15, 12, True, "#0B1120")
 
-        ukuran_judul = 40 if layout in {"cover", "outro"} else 36
-        h_utama = _gambar_teks_pas_kotak(
-            draw, (pad_x, ky1 + 80), scene["kata_kunci_utama"], lebar_dalam, ukuran_judul, 22, True, merah
-        )
-        garis_w = int(min(210, lebar_dalam) * _ease_out_cubic(min(1.0, progres_scene / 0.32)))
-        y_garis = ky1 + 80 + h_utama + 14
-        draw.rounded_rectangle([pad_x, y_garis, pad_x + max(20, garis_w), y_garis + 6], radius=3, fill=kuning_oranye)
+        h_u = _gambar_teks_pas_kotak(draw, (kx1 + 26, ky1 + 70), scene["kata_kunci_utama"], (kx2 - kx1) - 52, 36, 20, True, "#FFFFFF")
+        yg = ky1 + 70 + h_u + 12
+        draw.rectangle([kx1 + 26, yg, kx1 + 220, yg + 6], fill=teal_cerah)
 
-        y_chip = y_garis + 22
-        for idx_c, chip_teks in enumerate(daftar_chip):
-            ambang = 0.14 + idx_c * 0.15
+        yc = yg + 20
+        for idx_c, chip in enumerate(daftar_chip):
+            ambang = 0.14 + idx_c * 0.14
             if progres_scene < ambang:
                 continue
-            muncul = _ease_out_back((progres_scene - ambang) / 0.15)
-            geser_x = int((1.0 - muncul) * 24)
-            draw.rounded_rectangle(
-                [pad_x + geser_x, y_chip, kx2 - 30 + geser_x, y_chip + 52],
-                radius=13,
-                fill="#FDF7EC",
-                outline="#FDE68A",
-                width=2,
-            )
-            draw.rounded_rectangle(
-                [pad_x + 12 + geser_x, y_chip + 12, pad_x + 18 + geser_x, y_chip + 40],
-                radius=3,
-                fill=merah,
-            )
-            _gambar_teks_pas_kotak(
-                draw,
-                (pad_x + 30 + geser_x, y_chip + 13),
-                chip_teks,
-                lebar_dalam - 44,
-                21,
-                14,
-                True,
-                tinta_gelap,
-            )
-            y_chip += 62
+            m = _ease_out_back((progres_scene - ambang) / 0.14)
+            gx = int((1.0 - m) * 20)
+            _gambar_kotak_pixel(draw, (kx1 + 26 + gx, yc, kx2 - 26 + gx, yc + 50), "#1A2740", teal_cerah, px=3)
+            draw.rectangle([kx1 + 42 + gx, yc + 15, kx1 + 60 + gx, yc + 35], fill=emas)
+            _gambar_teks_pas_kotak(draw, (kx1 + 74 + gx, yc + 13), chip, (kx2 - kx1) - 116, 19, 13, True, "#F8FAFC")
+            yc += 60
 
-    # 4. Progress bar tersegmen per-bab di bawah layar
-    _gambar_teks_pas_kotak(
-        draw, (38, 484), "StudyBuddy AI · Motion Grafis 30 FPS", 340, 13, 11, False, tinta_abu
-    )
-    bar_x1, bar_y1, bar_x2, bar_y2 = 38, 508, lebar - 38, 516
-    gap_seg = 8
-    total_w_bar = bar_x2 - bar_x1 - gap_seg * max(0, total_scene - 1)
-    seg_w = max(20, total_w_bar // max(1, total_scene))
+    # 3. Bottom HUD: Caption & Segmented Pixel Progress Bar adaptif
+    warna_cap = "#CBD5E1" if gelap else tinta_abu
+    _gambar_teks_pas_kotak(draw, (36, 486), "StudyBuddy AI · Hi-Bit Pixel 30 FPS", 340, 13, 11, False, warna_cap)
+    bx1, by1, bx2, by2 = 36, 510, lebar - 36, 520
+    gap = 8
+    total_w = bx2 - bx1 - gap * max(0, total_scene - 1)
+    seg_w = max(20, total_w // max(1, total_scene))
+    warna_kosong = "#1E293B" if gelap else "#DCE4EE"
+    warna_isi = teal_cerah if gelap else kobalt
     for i_seg in range(total_scene):
-        sx1 = bar_x1 + i_seg * (seg_w + gap_seg)
-        sx2 = bar_x2 if i_seg == total_scene - 1 else sx1 + seg_w
-        draw.rounded_rectangle([sx1, bar_y1, sx2, bar_y2], radius=4, fill="#EAE0CE")
+        sx1 = bx1 + i_seg * (seg_w + gap)
+        sx2 = bx2 if i_seg == total_scene - 1 else sx1 + seg_w
+        draw.rectangle([sx1, by1, sx2, by2], fill=warna_kosong)
         if i_seg < indeks_scene:
-            draw.rounded_rectangle([sx1, bar_y1, sx2, bar_y2], radius=4, fill=merah)
+            draw.rectangle([sx1, by1, sx2, by2], fill=warna_isi)
         elif i_seg == indeks_scene:
-            isi_seg = max(8, int((sx2 - sx1) * max(0.04, min(1.0, progres_scene))))
-            draw.rounded_rectangle([sx1, bar_y1, sx1 + isi_seg, bar_y2], radius=4, fill=merah)
-            draw.ellipse([sx1 + isi_seg - 6, bar_y1 - 2, sx1 + isi_seg + 6, bar_y2 + 2], fill=kuning_oranye)
+            isi = max(8, int((sx2 - sx1) * max(0.05, min(1.0, progres_scene))))
+            draw.rectangle([sx1, by1, sx1 + isi, by2], fill=warna_isi)
+            draw.rectangle([sx1 + isi - 5, by1 - 2, sx1 + isi + 5, by2 + 2], fill=emas)
 
     return frame
+
+
+def _muat_logo_mini_video(jalur_logo: Path, target_w: int = 124):
+    """Memuat dan mengecilkan logo PNG transparan untuk HUD video Hi-Bit Pixel."""
+    if not jalur_logo.exists():
+        return None
+    try:
+        img = Image.open(jalur_logo).convert("RGBA")
+        rasio = target_w / float(img.width)
+        return img.resize((target_w, max(1, int(img.height * rasio))), Image.Resampling.LANCZOS)
+    except Exception:
+        return None
 
 
 def buat_video_ringkasan(
@@ -2533,49 +4195,28 @@ def buat_video_ringkasan(
     judul_topik: str = "Ringkasan Materi Belajar",
     gaya: str = "Ringkas",
     label_suara: str = "Gadis (Wanita)",
-    voiceover_bytes_ada: bytes | None = None,
-    voiceover_info_ada: str | None = None,
-    durasi_scene_ada: list[float] | None = None,
-    storyboard_scenes: list[dict] | None = None,
-    pakai_ai_storyboard: bool = False,
+    skrip_scenes: list[dict] | None = None,
+    pakai_ai_skrip: bool = False,
     api_key: str = "",
     provider_name: str = "",
     model_name: str = "",
-) -> tuple[bytes | None, str | None, str, bytes | None, str | None, list[float] | None, list[dict], bool]:
+) -> tuple[bytes | None, str | None, str, list[dict], bool]:
     """
-    Membuat video motion grafis 540p 30 FPS (.mp4) ramah semua perangkat dengan transisi halus,
-    storyboard AI, dan sinkronisasi suara per-scene.
+    Membuat video Hi-Bit Pixel Art 540p 30 FPS (.mp4) dengan skrip ala Instagram sebagai patokan utama
+    timeline, transisi skrip, 6 panggung visual berbeda, dan narasi suara yang diselaraskan ke skrip.
     """
     if Image is None or ImageDraw is None or ImageFont is None:
-        return (
-            None,
-            "Library `Pillow` belum terpasang untuk menggambar motion grafis.",
-            "",
-            None,
-            None,
-            None,
-            [],
-            False,
-        )
+        return None, "Library `Pillow` belum terpasang untuk menggambar video piksel.", "", [], False
 
     ffmpeg_exe = _dapatkan_ffmpeg_exe()
     if not ffmpeg_exe:
-        return (
-            None,
-            "Mesin `ffmpeg` (`imageio-ffmpeg`) belum tersedia untuk merender video MP4.",
-            "",
-            None,
-            None,
-            None,
-            [],
-            False,
-        )
+        return None, "Mesin `ffmpeg` (`imageio-ffmpeg`) belum tersedia untuk merender video MP4.", "", [], False
 
-    if storyboard_scenes:
-        scenes = storyboard_scenes
-        pakai_ai = pakai_ai_storyboard
+    if skrip_scenes:
+        scenes = skrip_scenes
+        pakai_ai = pakai_ai_skrip
     else:
-        scenes, pakai_ai = buat_storyboard_motion_ai(
+        scenes, pakai_ai = buat_skrip_video_instagram_ai(
             teks_markdown=teks_markdown,
             judul_topik=judul_topik,
             gaya=gaya,
@@ -2585,68 +4226,65 @@ def buat_video_ringkasan(
         )
 
     if not scenes:
-        return None, "Ringkasan kosong sehingga video motion grafis tidak dapat dibuat.", "", None, None, None, [], False
+        return None, "Ringkasan kosong sehingga video animasi tidak dapat dibuat.", "", [], False
 
-    # Gunakan voice over yang sudah ada jika sesuai; jika belum, buat per-scene agar pas milidetik
-    audio_bytes = voiceover_bytes_ada
-    info_suara = voiceover_info_ada or label_suara
-    durasi_scene = durasi_scene_ada
-    if not audio_bytes:
-        audio_bytes, durasi_scene, err_audio, info_suara = buat_audio_per_scene_dan_gabung(scenes, label_suara)
-        if err_audio or not audio_bytes:
-            return None, err_audio or "Gagal membuat narasi voice over.", "", None, None, None, scenes, pakai_ai
-
+    durasi_beat: list[float] | None = None
+    info_suara = label_suara
     try:
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp_path = Path(tmp_dir)
-            mp3_path = tmp_path / "voiceover.mp3"
-            mp4_path = tmp_path / "studybuddy_motion.mp4"
-            mp3_path.write_bytes(audio_bytes)
+            wav_path, durasi_beat, err_audio, info_suara = buat_audio_sesuai_skrip_video(
+                scenes=scenes,
+                label_suara=label_suara,
+                ffmpeg_exe=ffmpeg_exe,
+                tmp_path=tmp_path,
+            )
+            if err_audio or not wav_path or not durasi_beat:
+                return None, err_audio or "Gagal menyusun audio sesuai timeline skrip.", "", scenes, pakai_ai
 
+            mp4_path = tmp_path / "studybuddy_hibit.mp4"
             fps = 30
-            total_durasi = _ukur_durasi_audio_detik(ffmpeg_exe, mp3_path, perkiraan_default=22.0)
+            total_durasi = sum(durasi_beat)
             total_frames = max(fps * 4, int(round(total_durasi * fps)))
 
-            # Hitung batas frame tepat per-scene (prioritaskan durasi aktual tiap segmen suara)
             batas_frame: list[tuple[int, int]] = []
-            if durasi_scene and len(durasi_scene) == len(scenes) and sum(durasi_scene) > 0.5:
-                bobot = [max(1.2, float(d)) for d in durasi_scene]
-            else:
-                bobot = [max(15, len(s.get("narasi", ""))) for s in scenes]
-
-            total_bobot = sum(bobot)
             kursor_f = 0
-            for idx_s, b in enumerate(bobot):
-                if idx_s == len(bobot) - 1:
+            for idx_s, d_beat in enumerate(durasi_beat):
+                if idx_s == len(durasi_beat) - 1:
                     akhir_f = total_frames
                 else:
-                    jatah = max(fps * 2, int(round(total_frames * (b / total_bobot))))
-                    sisa_scene = len(bobot) - idx_s - 1
+                    jatah = max(fps * 2, int(round(d_beat * fps)))
+                    sisa_scene = len(durasi_beat) - idx_s - 1
                     maks_boleh = max(kursor_f + 1, total_frames - sisa_scene * fps)
                     akhir_f = min(maks_boleh, kursor_f + jatah)
                 batas_frame.append((kursor_f, max(kursor_f + 1, akhir_f)))
                 kursor_f = akhir_f
 
-            # Siapkan seluruh aset statis sekali saja agar 30 FPS ringan
-            latar_dasar = _buat_latar_krem_dotgrid(960, 540)
+            # Cache seluruh aset statis per-panggung & sprite agar render 30 FPS ringan
+            latar_panggung_cache = {
+                pg: _buat_latar_panggung_hibit(pg, 960, 540)
+                for pg in {s.get("panggung", "stage_desk") for s in scenes}
+            }
             sprites_pixel = {
-                (p, m, k): _buat_sprite_pixel_art(p, mulut_terbuka=m, berkedip=k, skala=9)
+                (p, m, k, sy): _buat_sprite_hibit_mascot(
+                    pose=p, mulut_terbuka=m, berkedip=k, syal_frame=sy, skala=7
+                )
                 for p in (0, 1, 2, 3)
                 for m in (False, True)
                 for k in (False, True)
+                for sy in (0, 1)
             }
-            logo_mini = None
-            if LOGO_PATH.exists():
-                try:
-                    l_img = Image.open(LOGO_PATH).convert("RGBA")
-                    target_w = 132
-                    rasio = target_w / float(l_img.width)
-                    logo_mini = l_img.resize(
-                        (target_w, max(1, int(l_img.height * rasio))),
-                        Image.Resampling.LANCZOS,
-                    )
-                except Exception:
-                    logo_mini = None
+            ikon_dibutuhkan = {s.get("ikon_pixel", "book") for s in scenes} | {"trophy"}
+            ikon_cache = {ik: _buat_ikon_hibit_pixel(ik, skala=4) for ik in ikon_dibutuhkan}
+            visual_dibutuhkan = {s.get("visual_materi", "buku_ilmu") for s in scenes} | {"buku_ilmu"}
+            sprite_ilustrasi = {
+                vis: _buat_sprite_ilustrasi_pixel(vis, skala=7)
+                for vis in visual_dibutuhkan
+                if vis not in {"dna_sel", "ekonomi_grafik"}
+            }
+
+            logo_light = _muat_logo_mini_video(LOGO_PATH, target_w=124)
+            logo_dark = _muat_logo_mini_video(LOGO_DARK_PATH, target_w=124)
 
             cmd = [
                 ffmpeg_exe,
@@ -2664,7 +4302,7 @@ def buat_video_ringkasan(
                 "-i",
                 "pipe:0",
                 "-i",
-                str(mp3_path),
+                str(wav_path),
                 "-c:v",
                 "libx264",
                 "-profile:v",
@@ -2698,7 +4336,7 @@ def buat_video_ringkasan(
                 stderr=subprocess.DEVNULL,
             )
 
-            trans_frames = 9  # 0.30 detik cross-fade halus antar scene
+            trans_frames = 9  # 0.30 detik transisi skrip antar panggung
             try:
                 for f_idx in range(total_frames):
                     indeks_s = len(scenes) - 1
@@ -2709,38 +4347,49 @@ def buat_video_ringkasan(
                             awal_s, akhir_s = a, z
                             break
 
+                    scene_aktif = scenes[indeks_s]
+                    panggung_aktif = scene_aktif.get("panggung", "stage_desk")
                     progres_scene = (f_idx - awal_s) / float(max(1, akhir_s - awal_s))
                     progres_total = f_idx / float(max(1, total_frames - 1))
                     waktu_detik = f_idx / float(fps)
 
                     frame_img = _render_frame_motion(
-                        latar_dasar=latar_dasar,
-                        logo_mini=logo_mini,
+                        latar_dasar=latar_panggung_cache[panggung_aktif],
+                        logo_light=logo_light,
+                        logo_dark=logo_dark,
                         sprites_pixel=sprites_pixel,
-                        scene=scenes[indeks_s],
+                        ikon_cache=ikon_cache,
+                        scene=scene_aktif,
                         indeks_scene=indeks_s,
                         total_scene=len(scenes),
                         progres_scene=progres_scene,
                         progres_total=progres_total,
                         waktu_detik=waktu_detik,
+                        sprite_ilustrasi=sprite_ilustrasi,
                     )
 
-                    # Cross-fade halus di awal scene berikutnya
                     f_lokal = f_idx - awal_s
                     if indeks_s > 0 and f_lokal < trans_frames:
+                        scene_lalu = scenes[indeks_s - 1]
+                        panggung_lalu = scene_lalu.get("panggung", "stage_desk")
                         frame_lalu = _render_frame_motion(
-                            latar_dasar=latar_dasar,
-                            logo_mini=logo_mini,
+                            latar_dasar=latar_panggung_cache[panggung_lalu],
+                            logo_light=logo_light,
+                            logo_dark=logo_dark,
                             sprites_pixel=sprites_pixel,
-                            scene=scenes[indeks_s - 1],
+                            ikon_cache=ikon_cache,
+                            scene=scene_lalu,
                             indeks_scene=indeks_s - 1,
                             total_scene=len(scenes),
                             progres_scene=1.0,
                             progres_total=progres_total,
                             waktu_detik=waktu_detik,
+                            sprite_ilustrasi=sprite_ilustrasi,
                         )
-                        alpha = _ease_out_cubic(f_lokal / float(trans_frames))
-                        frame_img = Image.blend(frame_lalu, frame_img, alpha)
+                        aksi_t = scene_aktif.get("aksi_visual", "cross_fade")
+                        frame_img = _terapkan_transisi_hibit(
+                            frame_lalu, frame_img, aksi_t, f_lokal / float(trans_frames)
+                        )
 
                     if proc.stdin:
                         proc.stdin.write(frame_img.tobytes())
@@ -2754,44 +4403,16 @@ def buat_video_ringkasan(
                 raise
 
             if proc.returncode != 0 or not mp4_path.exists():
-                return (
-                    None,
-                    "Gagal merender video motion grafis. Silakan coba lagi.",
-                    "",
-                    audio_bytes,
-                    info_suara,
-                    durasi_scene,
-                    scenes,
-                    pakai_ai,
-                )
+                return None, "Gagal merender video animasi Hi-Bit Pixel. Silakan coba lagi.", "", scenes, pakai_ai
 
             mp4_bytes = mp4_path.read_bytes()
-            label_script = "Naskah AI" if pakai_ai else "Naskah Otomatis"
-            info_video = f"Motion Grafis 540p · 30 FPS · {len(scenes)} scene · {label_script} · {info_suara}"
-            return mp4_bytes, None, info_video, audio_bytes, info_suara, durasi_scene, scenes, pakai_ai
+            info_video = f"Hi-Bit Pixel 540p · 30 FPS · {len(scenes)} beat visual · {info_suara}"
+            return mp4_bytes, None, info_video, scenes, pakai_ai
 
     except subprocess.TimeoutExpired:
-        return (
-            None,
-            "Waktu pembuatan video motion grafis habis. Coba ringkasan gaya Ringkas.",
-            "",
-            audio_bytes,
-            info_suara,
-            durasi_scene,
-            scenes,
-            pakai_ai,
-        )
+        return None, "Waktu pembuatan video animasi habis. Coba ringkasan gaya Ringkas.", "", scenes, pakai_ai
     except Exception:
-        return (
-            None,
-            "Terjadi kendala saat membuat video motion grafis. Silakan coba lagi.",
-            "",
-            audio_bytes,
-            info_suara,
-            durasi_scene,
-            scenes,
-            pakai_ai,
-        )
+        return None, "Terjadi kendala saat membuat video animasi Hi-Bit Pixel. Silakan coba lagi.", "", scenes, pakai_ai
 
 
 def ambil_teks_dari_url(url: str) -> dict:
@@ -4221,7 +5842,7 @@ def _jalankan_video_ringkasan(
     model_name: str,
     paksa_ulang: bool = False,
 ) -> None:
-    """Mengambil video dari cache workspace atau merender 540p 30 FPS lalu menyimpannya ke disk."""
+    """Mengambil video Hi-Bit Pixel dari cache atau merender dengan patokan skrip video tersembunyi."""
     r_hash = _hash_teks(teks_ringkasan)
     kunci_v = f"{r_hash}:{suara_aktif}"
     video_cache = st.session_state.get("video_cache", {})
@@ -4240,58 +5861,31 @@ def _jalankan_video_ringkasan(
 
     daftar_src = st.session_state.get("daftar_sumber", [])
     judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
-    sb_cache = st.session_state.get("storyboard_cache", {})
-    sb_simpan = (None if paksa_ulang else (sb_cache.get(r_hash) or st.session_state.get("ringkasan_storyboard"))) or {}
+    vscript_cache = st.session_state.get("video_script_cache", {})
+    skrip_simpan = (None if paksa_ulang else vscript_cache.get(r_hash)) or {}
 
-    audio_cache = st.session_state.get("audio_cache", {})
-    entri_a = audio_cache.get(kunci_v)
-    vo_tersedia = None
-    vo_info_tersedia = None
-    durasi_scene_tersedia = None
-    if not paksa_ulang:
-        if st.session_state.get("ringkasan_audio_suara") == suara_aktif and st.session_state.get("ringkasan_audio_bytes"):
-            vo_tersedia = st.session_state.get("ringkasan_audio_bytes")
-            vo_info_tersedia = st.session_state.get("ringkasan_audio_info")
-            durasi_scene_tersedia = st.session_state.get("ringkasan_audio_durasi_scene")
-        elif isinstance(entri_a, dict) and entri_a.get("file"):
-            bytes_a = _baca_media_workspace(entri_a["file"])
-            if bytes_a:
-                vo_tersedia = bytes_a
-                vo_info_tersedia = entri_a.get("info")
-                durasi_scene_tersedia = entri_a.get("durasi_scene")
-
-    pesan_proses = (
-        "Merender video motion grafis 30 FPS dari voice over yang sudah dibuat…"
-        if vo_tersedia
-        else f"Menyusun naskah AI, voice over, & video 30 FPS ({suara_aktif})…"
-    )
+    pesan_proses = f"Menyusun skrip visual & merender video Hi-Bit Pixel 30 FPS ({suara_aktif})…"
     with st.spinner(pesan_proses):
         (
             mp4_bytes,
             err_video,
             info_video,
-            vo_baru,
-            info_vo_baru,
-            durasi_baru,
-            scenes_dipakai,
-            pakai_ai_baru,
+            skrip_dipakai,
+            pakai_ai_skrip,
         ) = buat_video_ringkasan(
             teks_ringkasan,
             judul_topik=judul_topik,
             gaya=gaya_tersimpan,
             label_suara=suara_aktif,
-            voiceover_bytes_ada=vo_tersedia,
-            voiceover_info_ada=vo_info_tersedia,
-            durasi_scene_ada=durasi_scene_tersedia,
-            storyboard_scenes=sb_simpan.get("scenes"),
-            pakai_ai_storyboard=bool(sb_simpan.get("pakai_ai", False)),
+            skrip_scenes=skrip_simpan.get("scenes"),
+            pakai_ai_skrip=bool(skrip_simpan.get("pakai_ai", False)),
             api_key=api_key,
             provider_name=provider_name,
             model_name=model_name,
         )
 
     if err_video or not mp4_bytes:
-        st.error(err_video or "Gagal merender video motion grafis.")
+        st.error(err_video or "Gagal merender video Hi-Bit Pixel.")
         return
 
     nama_v = _simpan_media_workspace(mp4_bytes, "video", _hash_teks(kunci_v), "mp4")
@@ -4306,29 +5900,13 @@ def _jalankan_video_ringkasan(
     st.session_state["ringkasan_video_info"] = info_video
     st.session_state["ringkasan_video_suara"] = suara_aktif
 
-    if scenes_dipakai:
-        sb_obj = {"scenes": scenes_dipakai, "pakai_ai": pakai_ai_baru}
-        st.session_state["ringkasan_storyboard"] = sb_obj
-        sb_cache[r_hash] = sb_obj
-        st.session_state["storyboard_cache"] = sb_cache
-
-    if not vo_tersedia and vo_baru:
-        nama_a = _simpan_media_workspace(vo_baru, "audio", _hash_teks(kunci_v), "mp3")
-        audio_cache[kunci_v] = {
-            "file": nama_a,
-            "info": info_vo_baru,
-            "suara": suara_aktif,
-            "durasi_scene": durasi_baru,
-        }
-        st.session_state["audio_cache"] = audio_cache
-        st.session_state["ringkasan_audio_file"] = nama_a
-        st.session_state["ringkasan_audio_bytes"] = vo_baru
-        st.session_state["ringkasan_audio_info"] = info_vo_baru
-        st.session_state["ringkasan_audio_suara"] = suara_aktif
-        st.session_state["ringkasan_audio_durasi_scene"] = durasi_baru
+    if skrip_dipakai:
+        # Disimpan diam-diam di cache tersembunyi untuk pemakaian suara lain, tidak pernah ditampilkan di UI
+        vscript_cache[r_hash] = {"scenes": skrip_dipakai, "pakai_ai": pakai_ai_skrip}
+        st.session_state["video_script_cache"] = vscript_cache
 
     simpan_sesi_aktif_ke_histori()
-    st.toast("Video motion grafis 30 FPS siap ditonton!", icon=":material/movie:")
+    st.toast("Video Hi-Bit Pixel 30 FPS siap ditonton!", icon=":material/movie:")
 
 
 def render_tab_ringkasan(
