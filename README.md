@@ -14,7 +14,7 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 2. **📝 Ringkasan Catatan, Audio & Video Generator**
    - 3 pilihan gaya: **Ringkas**, **Mendalam**, dan **Siap Ujian**.
    - Format keluaran tetap: **Intisari Utama**, **Poin-Poin Penting**, dan **Istilah Kunci** (berbasis materi unggahan / anti-halusinasi).
-   - Dilengkapi tombol **Dengarkan audio** (narasi voice over Neural Bahasa Indonesia Gadis/Ardi via `edge-tts` + unduh `.mp3`), **Buat video** (video **Motion Grafis 540p 30 FPS `.mp4`** dengan naskah AI terstruktur, sinkronisasi voice over per-scene, latar krem dot grid, aksen merah menyala & kuning-oranye, karakter 16-bit pixel art interaktif, kartu putih, perbandingan 2-kolom, & mockup HP modern), serta tombol unduh `.md`.
+   - Dilengkapi tombol **Dengarkan audio** (narasi voice over Neural Bahasa Indonesia Gadis/Ardi via `edge-tts` + unduh `.mp3`), **Buat video** (video **Hi-Bit Pixel Art 540p 30 FPS `.mp4`** yang digerakkan skrip explainer tersembunyi dengan ilustrasi animasi sesuai topik materi — seperti jantung berdetak + EKG, daun fotosintesis + O2, paru-paru bernapas, DNA berputar, sinapsis otak, atom, tata surya, listrik, AI, dan grafik — 6 panggung visual berbeda, transisi piksel dinamis, dan audio yang diselaraskan ke timeline skrip), serta tombol unduh `.md`.
 3. **🎯 Kuis Latihan Interaktif**
    - Pengaturan jumlah soal (**3–10 soal**) dan tingkat kesulitan (**Mudah**, **Sedang**, **Sulit**).
    - Keluaran **JSON terstruktur** dari AI lengkap dengan pembersihan markdown & mekanisme fallback.
