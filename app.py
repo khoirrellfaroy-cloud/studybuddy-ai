@@ -906,8 +906,10 @@ def potong_teks_aman(teks: str, batas: int = MAX_MATERIAL_CHARS) -> tuple[str, b
 
 def gabungkan_materi_aktif() -> tuple[str, bool, int, int]:
     """
-    Menggabungkan seluruh sumber yang sedang dicentang aktif di panel kanan,
-    lalu memotong aman bila melebihi batas karakter.
+    Menggabungkan seluruh sumber yang sedang dicentang aktif di panel kanan.
+    Jika total panjang melebihi MAX_MATERIAL_CHARS, jatah karakter dibagi rata ke setiap
+    sumber (sumber pendek tetap utuh agar sisanya bisa dipakai sumber lain) sebelum digabung,
+    sehingga semua sumber yang dicentang ikut terbaca oleh AI.
     Mengembalikan: (materi_aman, terpotong, panjang_asli, jumlah_sumber_aktif).
     """
     daftar_sumber = st.session_state.get("daftar_sumber", [])
@@ -915,13 +917,48 @@ def gabungkan_materi_aktif() -> tuple[str, bool, int, int]:
     if not sumber_aktif:
         return "", False, 0, 0
 
-    bagian = [
-        f"=== SUMBER {idx}: {s['judul']} ({s['tipe'].upper()}) ===\n{s['teks'].strip()}"
-        for idx, s in enumerate(sumber_aktif, start=1)
-    ]
-    gabungan = "\n\n".join(bagian).strip()
-    materi_aman, terpotong, panjang_asli = potong_teks_aman(gabungan, MAX_MATERIAL_CHARS)
-    return materi_aman, terpotong, panjang_asli, len(sumber_aktif)
+    headers: list[str] = []
+    teks_norm: list[str] = []
+    for idx, s in enumerate(sumber_aktif, start=1):
+        headers.append(f"=== SUMBER {idx}: {s['judul']} ({s['tipe'].upper()}) ===\n")
+        teks_bersih, _, _ = potong_teks_aman(s["teks"].strip(), batas=max(MAX_MATERIAL_CHARS, len(s["teks"]) + 100))
+        teks_norm.append(teks_bersih)
+
+    gabungan_penuh = "\n\n".join(f"{h}{t}" for h, t in zip(headers, teks_norm)).strip()
+    panjang_asli = len(gabungan_penuh)
+
+    if panjang_asli <= MAX_MATERIAL_CHARS:
+        return gabungan_penuh, False, panjang_asli, len(sumber_aktif)
+
+    n = len(sumber_aktif)
+    overhead = sum(len(h) for h in headers) + 2 * max(0, n - 1)
+    sisa_budget = max(n * 200, MAX_MATERIAL_CHARS - overhead)
+
+    # Pembagian jatah adil (water-filling): sumber pendek tidak membuang kuota,
+    # sementara sumber panjang mendapat porsi rata yang seimbang.
+    jatah_akhir: dict[int, int] = {}
+    belum_selesai = list(range(n))
+    while belum_selesai:
+        jatah = max(1, sisa_budget // len(belum_selesai))
+        pendek = [i for i in belum_selesai if len(teks_norm[i]) <= jatah]
+        if not pendek:
+            for i in belum_selesai:
+                jatah_akhir[i] = jatah
+            break
+        for i in pendek:
+            jatah_akhir[i] = len(teks_norm[i])
+            sisa_budget -= len(teks_norm[i])
+        belum_selesai = [i for i in belum_selesai if i not in set(pendek)]
+
+    bagian_rapi: list[str] = []
+    for i in range(n):
+        potong_i, _, _ = potong_teks_aman(teks_norm[i], batas=jatah_akhir[i])
+        bagian_rapi.append(f"{headers[i]}{potong_i}")
+
+    materi_aman = "\n\n".join(bagian_rapi).strip()
+    if len(materi_aman) > MAX_MATERIAL_CHARS:
+        materi_aman = materi_aman[:MAX_MATERIAL_CHARS].rstrip()
+    return materi_aman, True, panjang_asli, n
 
 
 def ekstrak_teks_pdf(uploaded_file) -> dict:
@@ -6686,12 +6723,24 @@ def main() -> None:
                     ):
                         tampilkan_dialog_sumber()
         elif terpotong:
-            st.warning(
-                f"Gabungan {jumlah_sumber_aktif} sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
-                f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
-                title="Pemotongan teks aman aktif",
-                icon=":material/content_cut:",
-            )
+            if jumlah_sumber_aktif > 1:
+                jatah_rata = MAX_MATERIAL_CHARS // jumlah_sumber_aktif
+                st.warning(
+                    f"Gabungan {jumlah_sumber_aktif} sumber aktif berjumlah {_format_angka_id(panjang_asli)} karakter "
+                    f"(melebihi batas {_format_angka_id(MAX_MATERIAL_CHARS)} karakter). "
+                    f"Agar semua sumber yang dicentang tetap terbaca oleh AI, jatah karakter dibagi merata "
+                    f"(~{_format_angka_id(jatah_rata)} karakter per sumber, total kini {_format_angka_id(len(materi_aktif))} karakter). "
+                    f"Matikan centang sumber lain jika ingin satu sumber dibaca lebih utuh.",
+                    title="Pembagian kuota adil per sumber aktif",
+                    icon=":material/content_cut:",
+                )
+            else:
+                st.warning(
+                    f"Sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
+                    f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
+                    title="Pemotongan teks aman aktif",
+                    icon=":material/content_cut:",
+                )
 
         tab1, tab2, tab3 = st.tabs(
             [
