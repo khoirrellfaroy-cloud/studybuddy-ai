@@ -4813,7 +4813,7 @@ def bersihkan_dan_parse_json_kuis(teks_mentah: str) -> tuple[list[dict] | None, 
 # ==============================================================================
 def terapkan_gaya_antarmuka(is_dark: bool) -> None:
     """
-    Menerapkan 17 variabel palet warna Light & Dark Theme, sidebar auto-hover desktop,
+    Menerapkan 17 variabel palet warna Light & Dark Theme, gaya sidebar bawaan yang bersih,
     mikro-interaksi halus, ring fokus aksesibel, angka tabular, dan prefers-reduced-motion.
     """
     skema = "dark" if is_dark else "light"
@@ -4836,8 +4836,6 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
         --warning-bg: #2D2412;
         --error-text: #F87171;
         --error-bg: #33171D;
-        --sb-shadow-edge: 2px 0 12px rgba(2, 6, 23, 0.38);
-        --sb-shadow-open: 12px 0 32px rgba(2, 6, 23, 0.56);
         """
     else:
         var_css = """
@@ -4858,8 +4856,6 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
         --warning-bg: #FEF3C7;
         --error-text: #DC2626;
         --error-bg: #FEE2E2;
-        --sb-shadow-edge: 2px 0 10px rgba(19, 34, 56, 0.06);
-        --sb-shadow-open: 10px 0 28px rgba(19, 34, 56, 0.14);
         """
 
     st.html(
@@ -4992,78 +4988,10 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
             animation: sbHeroMasuk 420ms cubic-bezier(0.22, 1, 0.36, 1) both;
         }}
 
-        /* Perilaku sidebar terbuka otomatis saat kursor mendekat (khusus desktop) */
-        @media (min-width: 769px) and (hover: hover) {{
-            section[data-testid="stSidebar"] {{
-                position: fixed !important;
-                top: 0 !important;
-                left: 0 !important;
-                height: 100vh !important;
-                z-index: 999 !important;
-                width: 46px !important;
-                min-width: 46px !important;
-                max-width: 46px !important;
-                overflow: hidden !important;
-                background-color: var(--bg-subtle) !important;
-                border-right: 1px solid var(--border-color) !important;
-                box-shadow: var(--sb-shadow-edge) !important;
-                transition: width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
-                            min-width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
-                            max-width 0.24s cubic-bezier(0.2, 0.8, 0.2, 1),
-                            box-shadow 0.24s ease !important;
-            }}
-
-            section[data-testid="stSidebar"]::after {{
-                content: "›";
-                position: absolute;
-                top: 50%;
-                left: 50%;
-                transform: translate(-50%, -50%);
-                width: 26px;
-                height: 52px;
-                border-radius: 10px;
-                background: var(--ai-surface);
-                border: 1px solid var(--border-color);
-                color: var(--brand-primary);
-                font-size: 20px;
-                font-weight: 700;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                pointer-events: none;
-                opacity: 1;
-                transition: opacity 0.16s ease;
-            }}
-
-            section[data-testid="stSidebar"]:hover,
-            section[data-testid="stSidebar"]:focus-within {{
-                width: 292px !important;
-                min-width: 292px !important;
-                max-width: 292px !important;
-                box-shadow: var(--sb-shadow-open) !important;
-            }}
-
-            section[data-testid="stSidebar"]:hover::after,
-            section[data-testid="stSidebar"]:focus-within::after {{
-                opacity: 0;
-            }}
-
-            section[data-testid="stSidebar"] [data-testid="stSidebarContent"] {{
-                width: 292px !important;
-                opacity: 0;
-                pointer-events: none;
-                transition: opacity 0.18s ease;
-            }}
-
-            section[data-testid="stSidebar"]:hover [data-testid="stSidebarContent"],
-            section[data-testid="stSidebar"]:focus-within [data-testid="stSidebarContent"] {{
-                opacity: 1;
-                pointer-events: auto;
-            }}
-
-            [data-testid="stAppViewContainer"] .stMain {{
-                padding-left: 46px !important;
-            }}
+        /* Gaya sidebar kiri bawaan agar otomatis mendorong area utama tanpa menutupi logo/konten */
+        section[data-testid="stSidebar"] {{
+            background-color: var(--bg-subtle) !important;
+            border-right: 1px solid var(--border-color) !important;
         }}
 
         /* Area daftar riwayat & footer tetap stabil di dasar sidebar */
@@ -5513,8 +5441,8 @@ def tampilkan_dialog_sumber() -> None:
 # ==============================================================================
 def render_sidebar(is_dark: bool) -> tuple[str, str, str]:
     """
-    Menampilkan panel kiri auto-hover berisi tombol Percakapan baru, daftar riwayat sesi,
-    dan tombol Penyedia & Model di bagian bawah.
+    Menampilkan panel kiri (collapsible bawaan Streamlit) berisi tombol Percakapan baru,
+    daftar riwayat sesi, dan tombol Penyedia & Model di bagian bawah.
     """
     terapkan_gaya_antarmuka(is_dark)
     _terapkan_pergantian_tema_jika_diminta()

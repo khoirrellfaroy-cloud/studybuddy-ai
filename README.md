@@ -22,9 +22,9 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 4. **💡 Penjelas Konsep Sulit**
    - Penjelasan istilah/topik dengan 3 gaya: **Analogi Pemula**, **Langkah demi Langkah**, dan **Contoh Nyata**.
    - Opsi menjadikan materi unggahan sebagai konteks utama dan riwayat tanya-jawab selama sesi berjalan (`st.session_state`).
-5. **🗂️ Sidebar Histori Auto-Hover, Tema Terang/Gelap, & Cache Anti-Render Ulang**
+5. **🗂️ Sidebar Histori Rapi, Tema Terang/Gelap, & Cache Anti-Render Ulang**
    - Mendukung **Tema Terang & Tema Gelap** lewat konfigurasi ganda `.streamlit/config.toml`, tombol **Mode terang / Mode gelap** 1 klik di header, serta logo adaptif (`assets/logo.png` & `assets/logo_dark.png`).
-   - Panel kiri terlipat rapi dan terbuka otomatis saat kursor mendekat, menampilkan tombol **Percakapan baru** serta daftar riwayat sesi belajar.
+   - Panel kiri dapat dibuka/tutup dengan rapi tanpa menutupi area utama, menampilkan tombol **Percakapan baru** serta daftar riwayat sesi belajar.
    - Seluruh sumber, ringkasan, audio `.mp3`, video `.mp4`, storyboard, kuis + jawaban/skor, serta tanya-jawab konsep tersimpan otomatis di *workspace cache* terisolasi per browser dan dipulihkan seketika saat berpindah histori maupun saat halaman dimuat ulang (F5), sehingga tidak perlu *generate* atau *render* ulang.
    - Pengaturan tema, penyedia AI, model, dan API key berada di tombol **Penyedia & Model** pada bagian bawah sidebar.
 
