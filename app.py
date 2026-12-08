@@ -142,10 +142,14 @@ MODEL_VIDEO_OPENROUTER = [
     "nvidia/nemotron-3.5-super-vl:free",
     "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
 ]
-# Pilihan suara Neural Bahasa Indonesia gratis (Microsoft Edge TTS)
+# Pilihan suara Neural gratis (Microsoft Edge TTS) untuk Bahasa Indonesia & Inggris
 PILIHAN_SUARA_AUDIO = {
     "Gadis (Wanita)": "id-ID-GadisNeural",
     "Ardi (Pria)": "id-ID-ArdiNeural",
+}
+PILIHAN_SUARA_AUDIO_EN = {
+    "Jenny (Female)": "en-US-JennyNeural",
+    "Guy (Male)": "en-US-GuyNeural",
 }
 # Folder penyimpanan workspace sementara terisolasi per browser (tahan refresh, tanpa DB permanen)
 WORKSPACE_CACHE_ROOT = Path(tempfile.gettempdir()) / "studybuddy_workspaces"
@@ -503,6 +507,7 @@ def _simpan_workspace_ke_disk() -> None:
             "sumber_counter": int(st.session_state.get("sumber_counter", 0)),
             "kuis_id": int(st.session_state.get("kuis_id", 0)),
             "preferensi_tema_ui": str(st.session_state.get("preferensi_tema_ui", "System")),
+            "preferensi_bahasa_ui": _bahasa_aktif(),
             "daftar_sesi": deepcopy(st.session_state.get("daftar_sesi", [])),
             "sesi_aktif": _bangun_snapshot_sesi_aktif() if _sesi_aktif_punya_isi() else None,
         }
@@ -535,6 +540,9 @@ def _muat_workspace_dari_disk() -> bool:
         tema_tersimpan = str(data.get("preferensi_tema_ui", "System"))
         if tema_tersimpan in {"System", "Light", "Dark"}:
             st.session_state["preferensi_tema_ui"] = tema_tersimpan
+        bahasa_tersimpan = str(data.get("preferensi_bahasa_ui", "id")).lower()
+        if bahasa_tersimpan in {"id", "en"}:
+            st.session_state["preferensi_bahasa_ui"] = bahasa_tersimpan
 
         sesi_aktif = data.get("sesi_aktif")
         if isinstance(sesi_aktif, dict) and sesi_aktif:
@@ -547,8 +555,39 @@ def _muat_workspace_dari_disk() -> bool:
 
 
 def _format_angka_id(angka: int) -> str:
-    """Memformat bilangan bulat sesuai kaidah titik ribuan Bahasa Indonesia."""
+    """Memformat bilangan bulat sesuai bahasa aktif (titik ribuan untuk ID, koma untuk EN)."""
+    if _bahasa_aktif() == "en":
+        return f"{int(angka):,}"
     return f"{int(angka):,}".replace(",", ".")
+
+
+def _bahasa_aktif() -> str:
+    """Mengembalikan kode bahasa antarmuka aktif ('id' atau 'en')."""
+    b = str(st.session_state.get("preferensi_bahasa_ui", "id")).lower()
+    return "en" if b == "en" else "id"
+
+
+def _tr(teks_id: str, teks_en: str) -> str:
+    """Memilih teks antarmuka sesuai bahasa aktif (Indonesia / English)."""
+    return teks_en if _bahasa_aktif() == "en" else teks_id
+
+
+def _kode_suara_tts(label_suara: str, bahasa: str = "id") -> tuple[str, str]:
+    """Memetakan pilihan suara pengguna ke kode Edge TTS & kode gTTS sesuai bahasa."""
+    low = (label_suara or "").lower()
+    is_female = any(k in low for k in ("gadis", "wanita", "jenny", "female"))
+    is_male = (not is_female) and any(k in low for k in ("ardi", "pria", "guy", "male"))
+    if bahasa == "en":
+        return ("en-US-GuyNeural" if is_male else "en-US-JennyNeural"), "en"
+    return ("id-ID-ArdiNeural" if is_male else "id-ID-GadisNeural"), "id"
+
+
+def _set_bahasa_ui(bahasa_baru: str) -> None:
+    """Menyimpan pilihan bahasa antarmuka ('id' atau 'en') ke state & disk."""
+    if bahasa_baru not in {"id", "en"}:
+        return
+    st.session_state["preferensi_bahasa_ui"] = bahasa_baru
+    _simpan_workspace_ke_disk()
 
 
 def _apakah_tema_gelap() -> bool:
@@ -611,21 +650,26 @@ def _sinkronkan_media_untuk_ringkasan_aktif(suara_pilihan: str | None = None) ->
     if not teks_ringkasan:
         return
 
+    lang = _bahasa_aktif()
+    default_suara = next(iter(PILIHAN_SUARA_AUDIO_EN)) if lang == "en" else "Gadis (Wanita)"
     r_hash = _hash_teks(teks_ringkasan)
     sb_cache = st.session_state.get("storyboard_cache", {})
-    if r_hash in sb_cache:
+    sb_key = f"{r_hash}:{lang}"
+    if sb_key in sb_cache:
+        st.session_state["ringkasan_storyboard"] = deepcopy(sb_cache[sb_key])
+    elif r_hash in sb_cache:
         st.session_state["ringkasan_storyboard"] = deepcopy(sb_cache[r_hash])
 
     suara_target = (
         suara_pilihan
         or st.session_state.get("ringkasan_audio_suara")
         or st.session_state.get("ringkasan_video_suara")
-        or "Gadis (Wanita)"
+        or default_suara
     )
 
     audio_cache = st.session_state.get("audio_cache", {})
-    kunci_a = f"{r_hash}:{suara_target}"
-    entri_a = audio_cache.get(kunci_a)
+    kunci_a = f"{r_hash}:{lang}:{suara_target}"
+    entri_a = audio_cache.get(kunci_a) or audio_cache.get(f"{r_hash}:{suara_target}")
     if isinstance(entri_a, dict) and entri_a.get("file"):
         bytes_a = _baca_media_workspace(entri_a["file"])
         if bytes_a:
@@ -645,8 +689,8 @@ def _sinkronkan_media_untuk_ringkasan_aktif(suara_pilihan: str | None = None) ->
         st.session_state["ringkasan_audio_durasi_scene"] = None
 
     video_cache = st.session_state.get("video_cache", {})
-    kunci_v = f"{r_hash}:{suara_target}"
-    entri_v = video_cache.get(kunci_v)
+    kunci_v = f"{r_hash}:{lang}:{suara_target}"
+    entri_v = video_cache.get(kunci_v) or video_cache.get(f"{r_hash}:{suara_target}")
     if isinstance(entri_v, dict) and entri_v.get("file"):
         bytes_v = _baca_media_workspace(entri_v["file"])
         if bytes_v:
@@ -675,6 +719,7 @@ def inisialisasi_session_state() -> None:
         "workspace_sid": None,
         "_workspace_sudah_dimuat": False,
         "preferensi_tema_ui": "System",
+        "preferensi_bahasa_ui": "id",
         # Konfigurasi AI (diatur melalui tombol Penyedia & Model)
         "provider_aktif": provider_awal,
         "model_aktif": model_awal,
@@ -1427,30 +1472,32 @@ def _bersihkan_teks_voiceover(teks: str) -> str:
 
 
 def buat_audio_ringkasan(
-    teks_markdown: str, label_suara: str = "Gadis (Wanita)", rate: str = "+4%"
+    teks_markdown: str, label_suara: str = "Gadis (Wanita)", rate: str = "+4%", bahasa: str = "id"
 ) -> tuple[bytes | None, str | None, str]:
     """
-    Mengubah teks ringkasan Markdown menjadi audio MP3 Bahasa Indonesia yang natural
-    memakai edge-tts (suara Neural Gadis/Ardi gratis tanpa API key), dengan fallback ke gTTS.
+    Mengubah teks ringkasan Markdown menjadi audio MP3 (Bahasa Indonesia / Inggris) yang natural
+    memakai edge-tts gratis tanpa API key, dengan fallback otomatis ke gTTS.
     """
     teks_polos = _bersihkan_teks_voiceover(teks_markdown)
     if not teks_polos:
-        return None, "Teks ringkasan kosong.", ""
+        return None, ("Summary text is empty." if bahasa == "en" else "Teks ringkasan kosong."), ""
 
     # Batasi agar pembuatan audio cepat & ringan (< 3.500 karakter)
     if len(teks_polos) > 3500:
         teks_polos = teks_polos[:3500].rsplit(" ", 1)[0]
 
-    # 1. Coba mesin utama: edge-tts (suara Neural Bahasa Indonesia)
+    kode_suara, kode_gtts = _kode_suara_tts(label_suara, bahasa)
+
+    # 1. Coba mesin utama: edge-tts
     if edge_tts is not None:
-        kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
         loop = asyncio.new_event_loop()
         try:
             audio_bytes = loop.run_until_complete(
                 _hasilkan_stream_edge_tts(teks_polos, kode_suara, rate=rate)
             )
             if audio_bytes:
-                return audio_bytes, None, f"Suara Neural: {label_suara}"
+                label_info = f"Neural Voice: {label_suara}" if bahasa == "en" else f"Suara Neural: {label_suara}"
+                return audio_bytes, None, label_info
         except Exception:
             pass
         finally:
@@ -1460,22 +1507,26 @@ def buat_audio_ringkasan(
     if gTTS is not None:
         try:
             buffer_mp3 = io.BytesIO()
-            tts = gTTS(text=teks_polos, lang="id", slow=False)
+            tts = gTTS(text=teks_polos, lang=kode_gtts, slow=False)
             tts.write_to_fp(buffer_mp3)
             buffer_mp3.seek(0)
-            return buffer_mp3.read(), None, "Suara cadangan (gTTS)"
+            return buffer_mp3.read(), None, ("Backup voice (gTTS)" if bahasa == "en" else "Suara cadangan (gTTS)")
         except Exception:
             pass
 
     return (
         None,
-        "Gagal membuat audio ringkasan. Pastikan koneksi internet aktif lalu coba lagi.",
+        (
+            "Failed to generate summary audio. Check your internet connection and try again."
+            if bahasa == "en"
+            else "Gagal membuat audio ringkasan. Pastikan koneksi internet aktif lalu coba lagi."
+        ),
         "",
     )
 
 
 def buat_audio_per_scene_dan_gabung(
-    scenes: list[dict], label_suara: str = "Gadis (Wanita)"
+    scenes: list[dict], label_suara: str = "Gadis (Wanita)", bahasa: str = "id"
 ) -> tuple[bytes | None, list[float] | None, str | None, str]:
     """
     Menghasilkan audio voice over per-scene secara paralel agar pergantian scene video
@@ -1483,20 +1534,21 @@ def buat_audio_per_scene_dan_gabung(
     Mengembalikan: (mp3_bytes, daftar_durasi_detik_atau_None, error_msg, info_suara).
     """
     if not scenes:
-        return None, None, "Daftar scene narasi kosong.", ""
+        return None, None, ("Narration scenes are empty." if bahasa == "en" else "Daftar scene narasi kosong."), ""
 
     teks_scenes: list[str] = []
     for s in scenes:
         t = _bersihkan_teks_voiceover(s.get("narasi", ""))
         if not t:
-            t = _bersihkan_teks_voiceover(s.get("kata_kunci_utama", "Materi belajar"))
+            t = _bersihkan_teks_voiceover(s.get("kata_kunci_utama", "Study material" if bahasa == "en" else "Materi belajar"))
         teks_scenes.append(t)
 
     ffmpeg_exe = _dapatkan_ffmpeg_exe()
+    kode_suara, _ = _kode_suara_tts(label_suara, bahasa)
+    label_info = f"Neural Voice: {label_suara}" if bahasa == "en" else f"Suara Neural: {label_suara}"
 
     # 1. Sintesis paralel via edge-tts agar cepat & tepat per-scene
     if edge_tts is not None:
-        kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
         loop = asyncio.new_event_loop()
         try:
             seg_bytes_list = loop.run_until_complete(
@@ -1557,13 +1609,13 @@ def buat_audio_per_scene_dan_gabung(
                     if not mp3_gabung:
                         mp3_gabung = b"".join(seg_bytes_list)
 
-                    return mp3_gabung, durasi_scene, None, f"Suara Neural: {label_suara}"
+                    return mp3_gabung, durasi_scene, None, label_info
             except Exception:
-                return b"".join(seg_bytes_list), None, None, f"Suara Neural: {label_suara}"
+                return b"".join(seg_bytes_list), None, None, label_info
 
     # 2. Fallback ke pembuatan audio tunggal (durasi dibagi proporsional oleh video engine)
     naskah_gabung = " ".join(teks_scenes)
-    audio_bytes, err_msg, info_suara = buat_audio_ringkasan(naskah_gabung, label_suara=label_suara)
+    audio_bytes, err_msg, info_suara = buat_audio_ringkasan(naskah_gabung, label_suara=label_suara, bahasa=bahasa)
     return audio_bytes, None, err_msg, info_suara
 
 
@@ -1572,6 +1624,7 @@ def buat_audio_sesuai_skrip_video(
     label_suara: str,
     ffmpeg_exe: str,
     tmp_path: Path,
+    bahasa: str = "id",
 ) -> tuple[Path | None, list[float] | None, str | None, str]:
     """
     Menghasilkan audio voice over per-beat yang diselaraskan ke timeline master skrip video
@@ -1579,20 +1632,20 @@ def buat_audio_sesuai_skrip_video(
     Mengembalikan: (jalur_wav_gabung, daftar_durasi_beat_final, pesan_error, info_suara).
     """
     if not scenes:
-        return None, None, "Skrip video kosong.", ""
+        return None, None, ("Video script is empty." if bahasa == "en" else "Skrip video kosong."), ""
 
     teks_scenes: list[str] = []
     for s in scenes:
         t = _bersihkan_teks_voiceover(s.get("narasi", ""))
         if not t:
-            t = _bersihkan_teks_voiceover(s.get("kata_kunci_utama", "Materi belajar"))
+            t = _bersihkan_teks_voiceover(s.get("kata_kunci_utama", "Study material" if bahasa == "en" else "Materi belajar"))
         teks_scenes.append(t)
 
     seg_bytes_list: list[bytes] = []
-    info_suara = f"Suara Neural: {label_suara}"
+    kode_suara, kode_gtts = _kode_suara_tts(label_suara, bahasa)
+    info_suara = f"Neural Voice: {label_suara}" if bahasa == "en" else f"Suara Neural: {label_suara}"
 
     if edge_tts is not None:
-        kode_suara = PILIHAN_SUARA_AUDIO.get(label_suara, "id-ID-GadisNeural")
         loop = asyncio.new_event_loop()
         try:
             seg_bytes_list = loop.run_until_complete(
@@ -1605,11 +1658,11 @@ def buat_audio_sesuai_skrip_video(
 
     if (len(seg_bytes_list) != len(teks_scenes) or not all(seg_bytes_list)) and gTTS is not None:
         seg_bytes_list = []
-        info_suara = "Suara cadangan (gTTS)"
+        info_suara = "Backup voice (gTTS)" if bahasa == "en" else "Suara cadangan (gTTS)"
         for teks_s in teks_scenes:
             try:
                 buf = io.BytesIO()
-                tts = gTTS(text=teks_s, lang="id", slow=False)
+                tts = gTTS(text=teks_s, lang=kode_gtts, slow=False)
                 tts.write_to_fp(buf)
                 seg_bytes_list.append(buf.getvalue())
             except Exception:
@@ -1809,18 +1862,19 @@ def _ekstrak_kata_kunci_pendek(teks: str, maks_kata: int = 4, maks_kar: int = 24
 
 
 def _susun_narasi_dan_scene_motion(
-    teks_markdown: str, judul_topik: str, gaya: str
+    teks_markdown: str, judul_topik: str, gaya: str, bahasa: str = "id"
 ) -> tuple[str, list[dict]]:
     """
     Fallback deterministik yang menyusun naskah voice over bergaya explainer santai
     sekaligus daftar scene motion grafis dengan variasi layout & kata kunci bersih.
     """
-    topik_bersih = _bersihkan_teks_slide(judul_topik) or "Materi Belajar"
+    is_en = bahasa == "en"
+    topik_bersih = _bersihkan_teks_slide(judul_topik) or ("Study Material" if is_en else "Materi Belajar")
     topik_singkat = _ekstrak_kata_kunci_pendek(topik_bersih, maks_kata=3, maks_kar=20)
 
     # Kelompokkan isi ringkasan berdasarkan heading ##
     bagian_map: list[tuple[str, list[str]]] = []
-    judul_bagian = "Intisari Utama"
+    judul_bagian = "Main Takeaways" if is_en else "Intisari Utama"
     butir: list[str] = []
     for baris_mentah in (teks_markdown or "").splitlines():
         baris = baris_mentah.strip()
@@ -1830,7 +1884,7 @@ def _susun_narasi_dan_scene_motion(
             if butir:
                 bagian_map.append((judul_bagian, butir))
                 butir = []
-            judul_bagian = _bersihkan_teks_slide(baris.lstrip("#").strip()) or "Materi"
+            judul_bagian = _bersihkan_teks_slide(baris.lstrip("#").strip()) or ("Material" if is_en else "Materi")
         else:
             teks_butir = _bersihkan_teks_slide(baris)
             if teks_butir:
@@ -1843,9 +1897,9 @@ def _susun_narasi_dan_scene_motion(
     istilah_kalimat: list[str] = []
     for jdl, isi in bagian_map:
         jdl_low = jdl.lower()
-        if "intisari" in jdl_low:
+        if "intisari" in jdl_low or "takeaway" in jdl_low or "overview" in jdl_low:
             intisari_kalimat.extend(isi)
-        elif "istilah" in jdl_low:
+        elif "istilah" in jdl_low or "term" in jdl_low or "glossary" in jdl_low:
             istilah_kalimat.extend(isi)
         else:
             poin_kalimat.extend(isi)
@@ -1861,12 +1915,21 @@ def _susun_narasi_dan_scene_motion(
     scenes.append(
         {
             "layout": "cover",
-            "label_atas": f"MODUL {gaya.upper()}"[:18],
+            "label_atas": f"{gaya.upper()} MODULE"[:18] if is_en else f"MODUL {gaya.upper()}"[:18],
             "kata_kunci_utama": topik_singkat.upper(),
-            "daftar_chip": ["KONSEP INTI", "ALUR PENTING", "SIAP KUIS"],
+            "daftar_chip": (
+                ["CORE IDEA", "KEY FLOW", "QUIZ READY"]
+                if is_en
+                else ["KONSEP INTI", "ALUR PENTING", "SIAP KUIS"]
+            ),
             "narasi": (
-                f"Pernah bingung memahami {topik_bersih}? "
-                f"Tenang, dalam beberapa puluh detik ini kita bedah intinya dengan gaya {gaya}."
+                f"Ever wondered how {topik_bersih} actually works? "
+                f"In less than a minute, let's break down the essentials in {gaya} style."
+                if is_en
+                else (
+                    f"Pernah bingung memahami {topik_bersih}? "
+                    f"Tenang, dalam beberapa puluh detik ini kita bedah intinya dengan gaya {gaya}."
+                )
             ),
             "pose": 2,
         }
@@ -1883,10 +1946,10 @@ def _susun_narasi_dan_scene_motion(
         scenes.append(
             {
                 "layout": "kartu",
-                "label_atas": "KONSEP INTI",
+                "label_atas": "CORE CONCEPT" if is_en else "KONSEP INTI",
                 "kata_kunci_utama": kata_kunci_inti.upper(),
                 "daftar_chip": chip_inti,
-                "narasi": f"Gambaran besarnya begini. {gabung_inti}",
+                "narasi": (f"Here is the big picture. {gabung_inti}" if is_en else f"Gambaran besarnya begini. {gabung_inti}"),
                 "pose": 1,
             }
         )
@@ -1896,11 +1959,14 @@ def _susun_narasi_dan_scene_motion(
         poin_terpilih = poin_kalimat[:3]
         kata_utama_poin = _ekstrak_kata_kunci_pendek(poin_terpilih[0], maks_kata=3, maks_kar=18)
         chip_poin = [_ekstrak_kata_kunci_pendek(p, maks_kata=3, maks_kar=22) for p in poin_terpilih]
-        narasi_poin = "Biar makin kebayang, pegang poin kuncinya ini. " + ". ".join(poin_terpilih)
+        narasi_poin = (
+            ("To make it stick, keep these key points in mind. " if is_en else "Biar makin kebayang, pegang poin kuncinya ini. ")
+            + ". ".join(poin_terpilih)
+        )
         scenes.append(
             {
                 "layout": "hp",
-                "label_atas": "POIN KUNCI",
+                "label_atas": "KEY POINTS" if is_en else "POIN KUNCI",
                 "kata_kunci_utama": kata_utama_poin.upper(),
                 "daftar_chip": chip_poin,
                 "narasi": narasi_poin,
@@ -1916,10 +1982,17 @@ def _susun_narasi_dan_scene_motion(
         scenes.append(
             {
                 "layout": "banding" if len(chip_2) >= 2 else "kartu",
-                "label_atas": "ALUR & HUBUNGAN" if len(chip_2) >= 2 else "DETAIL PENTING",
+                "label_atas": (
+                    ("FLOW & LINKS" if len(chip_2) >= 2 else "KEY DETAILS")
+                    if is_en
+                    else ("ALUR & HUBUNGAN" if len(chip_2) >= 2 else "DETAIL PENTING")
+                ),
                 "kata_kunci_utama": kata_utama_2.upper(),
                 "daftar_chip": chip_2,
-                "narasi": "Perhatikan juga bagian penting berikutnya. " + ". ".join(poin_lanjutan),
+                "narasi": (
+                    ("Also pay attention to these next crucial details. " if is_en else "Perhatikan juga bagian penting berikutnya. ")
+                    + ". ".join(poin_lanjutan)
+                ),
                 "pose": 1,
             }
         )
@@ -1928,15 +2001,18 @@ def _susun_narasi_dan_scene_motion(
     if istilah_kalimat:
         istilah_terpilih = istilah_kalimat[:3]
         chip_istilah = [_ekstrak_kata_kunci_pendek(i, maks_kata=3, maks_kar=22) for i in istilah_terpilih]
-        kata_istilah = chip_istilah[0] if chip_istilah else "ISTILAH WAJIB"
+        kata_istilah = chip_istilah[0] if chip_istilah else ("KEY TERMS" if is_en else "ISTILAH WAJIB")
         layout_istilah = "banding" if scenes[-1]["layout"] != "banding" and len(chip_istilah) >= 2 else "kartu"
         scenes.append(
             {
                 "layout": layout_istilah,
-                "label_atas": "ISTILAH WAJIB",
+                "label_atas": "KEY TERMS" if is_en else "ISTILAH WAJIB",
                 "kata_kunci_utama": kata_istilah.upper(),
                 "daftar_chip": chip_istilah,
-                "narasi": "Sebelum ujian, kunci dulu istilah penting ini di ingatanmu. " + ". ".join(istilah_terpilih),
+                "narasi": (
+                    ("Before any quiz, lock these essential terms into memory. " if is_en else "Sebelum ujian, kunci dulu istilah penting ini di ingatanmu. ")
+                    + ". ".join(istilah_terpilih)
+                ),
                 "pose": 3,
             }
         )
@@ -1945,12 +2021,20 @@ def _susun_narasi_dan_scene_motion(
     scenes.append(
         {
             "layout": "outro",
-            "label_atas": "KESIMPULAN",
-            "kata_kunci_utama": "UJI DI KUIS!",
-            "daftar_chip": ["PAHAM KONSEP", "LATIHAN SOAL", "SIAP UJIAN"],
+            "label_atas": "SUMMARY" if is_en else "KESIMPULAN",
+            "kata_kunci_utama": "TEST IN QUIZ!" if is_en else "UJI DI KUIS!",
+            "daftar_chip": (
+                ["GRASP IDEAS", "PRACTICE QUIZ", "EXAM READY"]
+                if is_en
+                else ["PAHAM KONSEP", "LATIHAN SOAL", "SIAP UJIAN"]
+            ),
             "narasi": (
-                "Nah, sekarang kamu sudah pegang intisarinya. "
-                "Langsung lanjut ke tab Kuis latihan biar materinya nempel kuat!"
+                "Now you have the full core picture. Head over to the Practice quiz tab to lock everything in!"
+                if is_en
+                else (
+                    "Nah, sekarang kamu sudah pegang intisarinya. "
+                    "Langsung lanjut ke tab Kuis latihan biar materinya nempel kuat!"
+                )
             ),
             "pose": 0,
         }
@@ -2068,14 +2152,53 @@ def buat_storyboard_motion_ai(
     api_key: str = "",
     provider_name: str = "",
     model_name: str = "",
+    bahasa: str = "id",
 ) -> tuple[list[dict], bool]:
     """
     Menyusun storyboard video explainer terstruktur memakai AI (anti-halusinasi) agar materi
     tajam, narasi luwes seperti mentor, dan kata kunci layar ringkas. Otomatis fallback bila offline.
     """
     if api_key and provider_name and model_name and teks_markdown.strip():
-        topik_bersih = _bersihkan_teks_slide(judul_topik) or "Materi Belajar"
-        prompt = f"""Kamu adalah Sutradara Video Explainer Edukasi Bahasa Indonesia.
+        topik_bersih = _bersihkan_teks_slide(judul_topik) or ("Study Material" if bahasa == "en" else "Materi Belajar")
+        if bahasa == "en":
+            prompt = f"""You are an English Educational Explainer Video Director.
+Turn the study summary below into a 5-to-6-scene motion-graphics storyboard spoken like a friendly mentor explaining to a student.
+
+STRICT RULES:
+1. ZERO HALLUCINATION: Use ONLY facts and concepts present in the study summary below.
+2. NARRATION ("narasi"):
+   - Natural spoken English, warm, clear, and engaging.
+   - NEVER read bullet points stiffly or mention Markdown symbols.
+   - Keep each scene 1-2 crisp sentences (about 14-26 words).
+3. ON-SCREEN KEYWORDS ONLY (NO OVERCROWDING):
+   - "label_atas": 1-2 short UPPERCASE words (max 16 chars, e.g. "CORE IDEA", "STEP 1 VS 2", "KEY TERMS").
+   - "kata_kunci_utama": MAX 3 UPPERCASE WORDS (max 20 chars).
+   - "daftar_chip": 2 to 3 super short keyword phrases (2-4 words, max 22 chars each).
+4. 5-6 SCENE FLOW: cover -> kartu -> hp -> banding -> kartu/hp -> outro (invite user to Practice quiz tab).
+5. Return ONLY valid JSON without markdown fences.
+
+JSON format:
+{{
+  "scenes": [
+    {{
+      "layout": "cover",
+      "label_atas": "HOOK",
+      "kata_kunci_utama": "SHORT TOPIC",
+      "daftar_chip": ["CORE CONCEPT", "REAL EXAMPLE", "QUIZ READY"],
+      "narasi": "A friendly, curious opening hook...",
+      "pose": 2
+    }}
+  ]
+}}
+
+TOPIC: {topik_bersih} (Style: {gaya})
+STUDY SUMMARY:
+\"\"\"
+{teks_markdown[:5000]}
+\"\"\"
+"""
+        else:
+            prompt = f"""Kamu adalah Sutradara Video Explainer Edukasi Bahasa Indonesia.
 Ubah ringkasan materi di bawah ini menjadi storyboard video motion grafis berisi 5 sampai 6 scene yang mengalir seperti mentor ramah menjelaskan ke pelajar.
 
 ATURAN WAJIB:
@@ -2130,7 +2253,7 @@ RINGKASAN MATERI:
             if scenes_ai:
                 return scenes_ai, True
 
-    _, scenes_fallback = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya)
+    _, scenes_fallback = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya, bahasa=bahasa)
     return scenes_fallback, False
 
 
@@ -2154,19 +2277,19 @@ AKSI_VISUAL_VALID = ("pixel_wipe", "slide_push", "cross_fade")
 
 
 def _pilih_visual_materi_dari_teks(teks: str, teks_cadangan: str = "") -> str:
-    """Memilih ilustrasi animasi Hi-Bit Pixel yang paling cocok dengan isi materi pelajaran."""
+    """Memilih ilustrasi animasi Hi-Bit Pixel yang paling cocok dengan isi materi pelajaran (ID & EN)."""
     aturan = [
-        ("jantung", ("jantung", "kardio", "serambi", "atrium", "bilik", "ventrikel", "aorta", "arteri", "vena", "kapiler", "nadi", "detak", "pompa darah", "peredaran darah", "sirkulasi darah", "hemoglobin")),
-        ("paru_napas", ("paru", "pernapasan", "respirasi", "alveolus", "bronkus", "trakea", "napas", "diafragma", "paru-paru")),
-        ("fotosintesis", ("fotosintesis", "klorofil", "kloroplas", "tilakoid", "stroma", "calvin", "tumbuhan", "daun", "stomata")),
-        ("dna_sel", ("dna", "rna", "gen", "genetika", "kromosom", "mitosis", "meiosis", "ribosom", "nukleus", "membran sel", "eukariotik", "prokariotik")),
-        ("otak", ("otak", "neuron", "sinapsis", "saraf", "kognitif", "memori", "refleks", "psikologi", "indra")),
-        ("atom_kimia", ("atom", "elektron", "proton", "neutron", "kimia", "molekul", "ion", "kovalen", "asam", "basa", "larutan", "reaksi kimia", "tabel periodik", "ph")),
-        ("tata_surya", ("tata surya", "planet", "orbit", "matahari", "bulan", "galaksi", "bintang", "rotasi", "revolusi", "gravitasi", "astronomi")),
-        ("listrik_fisika", ("listrik", "arus", "tegangan", "volt", "ampere", "hambatan", "ohm", "rangkaian", "magnet", "dinamo", "gelombang", "listrik statis", "energi kinetik")),
-        ("komputer_ai", ("komputer", "algoritma", "pemrograman", "coding", "python", "ai", "kecerdasan buatan", "machine learning", "neural", "database", "jaringan komputer", "cpu", "software")),
-        ("ekonomi_grafik", ("ekonomi", "inflasi", "permintaan", "penawaran", "pasar", "pdb", "saham", "investasi", "akuntansi", "laba", "statistik", "kurva", "persentase")),
-        ("sejarah_peta", ("sejarah", "kerajaan", "kolonial", "proklamasi", "kemerdekaan", "revolusi industri", "perang dunia", "peta", "benua", "geografi", "hukum", "konstitusi", "pancasila")),
+        ("jantung", ("jantung", "kardio", "serambi", "atrium", "bilik", "ventrikel", "aorta", "arteri", "vena", "kapiler", "nadi", "detak", "pompa darah", "peredaran darah", "sirkulasi darah", "hemoglobin", "heart", "cardiac", "ventricle", "blood", "pulse", "circulation")),
+        ("paru_napas", ("paru", "pernapasan", "respirasi", "alveolus", "bronkus", "trakea", "napas", "diafragma", "paru-paru", "lung", "lungs", "breathing", "respiration", "alveoli", "trachea", "diaphragm")),
+        ("fotosintesis", ("fotosintesis", "klorofil", "kloroplas", "tilakoid", "stroma", "calvin", "tumbuhan", "daun", "stomata", "photosynthesis", "chlorophyll", "chloroplast", "plant", "leaf", "leaves")),
+        ("dna_sel", ("dna", "rna", "gen", "genetika", "kromosom", "mitosis", "meiosis", "ribosom", "nukleus", "membran sel", "eukariotik", "prokariotik", "gene", "genetics", "chromosome", "nucleus", "cell")),
+        ("otak", ("otak", "neuron", "sinapsis", "saraf", "kognitif", "memori", "refleks", "psikologi", "indra", "brain", "synapse", "nerve", "cognitive", "memory", "psychology")),
+        ("atom_kimia", ("atom", "elektron", "proton", "neutron", "kimia", "molekul", "ion", "kovalen", "asam", "basa", "larutan", "reaksi kimia", "tabel periodik", "ph", "chemistry", "molecule", "chemical", "acid", "electron")),
+        ("tata_surya", ("tata surya", "planet", "orbit", "matahari", "bulan", "galaksi", "bintang", "rotasi", "revolusi", "gravitasi", "astronomi", "solar system", "sun", "moon", "galaxy", "gravity", "astronomy")),
+        ("listrik_fisika", ("listrik", "arus", "tegangan", "volt", "ampere", "hambatan", "ohm", "rangkaian", "magnet", "dinamo", "gelombang", "listrik statis", "energi kinetik", "electric", "electricity", "voltage", "circuit", "physics", "energy", "wave")),
+        ("komputer_ai", ("komputer", "algoritma", "pemrograman", "coding", "python", "ai", "kecerdasan buatan", "machine learning", "neural", "database", "jaringan komputer", "cpu", "software", "computer", "algorithm", "programming")),
+        ("ekonomi_grafik", ("ekonomi", "inflasi", "permintaan", "penawaran", "pasar", "pdb", "saham", "investasi", "akuntansi", "laba", "statistik", "kurva", "persentase", "economy", "economics", "inflation", "market", "finance", "statistics")),
+        ("sejarah_peta", ("sejarah", "kerajaan", "kolonial", "proklamasi", "kemerdekaan", "revolusi industri", "perang dunia", "peta", "benua", "geografi", "hukum", "konstitusi", "pancasila", "history", "kingdom", "war", "geography", "law", "constitution")),
     ]
     for sumber in ((teks or "").lower(), (teks_cadangan or "").lower()):
         if not sumber:
@@ -2215,24 +2338,35 @@ def _ringkas_kalimat_reels(teks: str, maks_kata: int = 20) -> str:
 
 
 def _susun_skrip_video_instagram_fallback(
-    teks_markdown: str, judul_topik: str, gaya: str
+    teks_markdown: str, judul_topik: str, gaya: str, bahasa: str = "id"
 ) -> list[dict]:
     """
     Menyusun skrip video edukasi ala Instagram Reels secara deterministik (tersembunyi dari user)
     sebagai patokan utama durasi, panggung visual beragam, ikon bervariasi, dan narasi ringkas.
     """
-    _, scenes_dasar = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya)
+    _, scenes_dasar = _susun_narasi_dan_scene_motion(teks_markdown, judul_topik, gaya, bahasa=bahasa)
     rotasi_panggung_tengah = ["stage_desk", "stage_phone", "stage_versus", "stage_diagram"]
     rotasi_aksi = ["pixel_wipe", "slide_push", "cross_fade"]
     cadangan_ikon_tengah = ["leaf", "flask", "gear", "chart", "brain", "globe", "book", "spark"]
-    tahap_panggung = {
-        "stage_hook": "HOOK",
-        "stage_desk": "KONSEP",
-        "stage_phone": "POIN",
-        "stage_versus": "PERBANDINGAN",
-        "stage_diagram": "ALUR",
-        "stage_outro": "CTA",
-    }
+    tahap_panggung = (
+        {
+            "stage_hook": "HOOK",
+            "stage_desk": "CONCEPT",
+            "stage_phone": "KEY POINTS",
+            "stage_versus": "COMPARE",
+            "stage_diagram": "FLOW",
+            "stage_outro": "CTA",
+        }
+        if bahasa == "en"
+        else {
+            "stage_hook": "HOOK",
+            "stage_desk": "KONSEP",
+            "stage_phone": "POIN",
+            "stage_versus": "PERBANDINGAN",
+            "stage_diagram": "ALUR",
+            "stage_outro": "CTA",
+        }
+    )
 
     hasil: list[dict] = []
     ikon_terpakai: set[str] = set()
@@ -2247,18 +2381,26 @@ def _susun_skrip_video_instagram_fallback(
 
         chips = list(s.get("daftar_chip", []))[:3]
         if panggung == "stage_versus" and len(chips) < 2:
-            chips = [chips[0] if chips else "FAKTOR UTAMA", "DAMPAK LANGSUNG"]
+            chips = [chips[0] if chips else ("MAIN FACTOR" if bahasa == "en" else "FAKTOR UTAMA"), "KEY IMPACT" if bahasa == "en" else "DAMPAK LANGSUNG"]
         if panggung == "stage_diagram":
             while len(chips) < 3:
-                cadangan = ["TAHAP AWAL", "PROSES INTI", "HASIL AKHIR"]
+                cadangan = ["START", "CORE PROCESS", "RESULT"] if bahasa == "en" else ["TAHAP AWAL", "PROSES INTI", "HASIL AKHIR"]
                 chips.append(cadangan[len(chips)])
 
         narasi_asli = s.get("narasi", "")
         if idx == 0:
-            topik_b = _bersihkan_teks_slide(judul_topik) or "materi ini"
-            narasi = f"Stop sebentar! Biar paham {topik_b} dalam hitungan detik, yuk bedah intinya sekarang."
+            topik_b = _bersihkan_teks_slide(judul_topik) or ("this topic" if bahasa == "en" else "materi ini")
+            narasi = (
+                f"Hold on! Let us break down the core idea of {topik_b} clearly in just a few seconds."
+                if bahasa == "en"
+                else f"Stop sebentar! Biar paham {topik_b} dalam hitungan detik, yuk bedah intinya sekarang."
+            )
         elif idx == total - 1:
-            narasi = _ringkas_kalimat_reels(narasi_asli, maks_kata=19)
+            narasi = (
+                "Now you have the big picture. Head to the Practice quiz tab to lock this concept in!"
+                if bahasa == "en"
+                else _ringkas_kalimat_reels(narasi_asli, maks_kata=19)
+            )
         else:
             teks_isi = re.sub(
                 r"^(Gambaran besarnya begini\.|Biar makin kebayang, pegang poin kuncinya ini\.|"
@@ -2282,6 +2424,13 @@ def _susun_skrip_video_instagram_fallback(
             ikon = kandidat_ikon
             ikon_terpakai.add(ikon)
 
+        label_def = _potong_kata_rapi(s.get("label_atas", "KEY IDEA" if bahasa == "en" else "POIN MATERI"), maks_kar=18).upper()
+        judul_def = _potong_kata_rapi(s.get("kata_kunci_utama", "CORE CONCEPT" if bahasa == "en" else "KONSEP INTI"), maks_kar=22).upper()
+        if bahasa == "en" and panggung == "stage_outro":
+            label_def = "SUMMARY"
+            judul_def = "TEST IN QUIZ!"
+            chips = ["GRASP CONCEPT", "PRACTICE QUIZ", "EXAM READY"]
+
         hasil.append(
             {
                 "tahap": tahap_panggung[panggung],
@@ -2293,8 +2442,8 @@ def _susun_skrip_video_instagram_fallback(
                 ),
                 "aksi_visual": rotasi_aksi[idx % len(rotasi_aksi)],
                 "durasi_detik": _estimasikan_durasi_beat_skrip(narasi, min_d=4.4, max_d=7.8),
-                "label_atas": _potong_kata_rapi(s.get("label_atas", "POIN MATERI"), maks_kar=18).upper(),
-                "kata_kunci_utama": _potong_kata_rapi(s.get("kata_kunci_utama", "KONSEP INTI"), maks_kar=22).upper(),
+                "label_atas": label_def,
+                "kata_kunci_utama": judul_def,
                 "daftar_chip": chips,
                 "narasi": narasi,
                 "pose": int(s.get("pose", idx % 4)) % 4,
@@ -2450,20 +2599,23 @@ def buat_skrip_video_instagram_ai(
     api_key: str = "",
     provider_name: str = "",
     model_name: str = "",
+    bahasa: str = "id",
 ) -> tuple[list[dict], bool]:
     """
     Menyusun skrip video edukasi pendek bergaya Instagram Reels terlebih dahulu (tersembunyi dari user)
     sebagai patokan penuh timeline, visual panggung beragam, transisi, dan narasi video Hi-Bit Pixel.
     """
     if api_key and provider_name and model_name and teks_markdown.strip():
-        topik_bersih = _bersihkan_teks_slide(judul_topik) or "Materi Belajar"
-        prompt = f"""Kamu adalah Kreator Konten Edukasi Instagram Reels & Sutradara Animasi Hi-Bit Pixel berbahasa Indonesia.
-Tugasmu menulis SKRIP VIDEO EXPLAINER PENDEK (5 sampai 6 beat) terlebih dahulu sebelum video dianimasikan.
+        topik_bersih = _bersihkan_teks_slide(judul_topik) or ("Study Material" if bahasa == "en" else "Materi Belajar")
+        bahasa_target = "English" if bahasa == "en" else "Bahasa Indonesia"
+        prompt = f"""Kamu adalah Kreator Konten Edukasi Instagram Reels & Sutradara Animasi Hi-Bit Pixel.
+Tugasmu menulis SKRIP VIDEO EXPLAINER PENDEK (5 sampai 6 beat) terlebih dahulu dalam bahasa **{bahasa_target}** sebelum video dianimasikan.
 Skrip ini akan menjadi PATOKAN UTAMA durasi, pergantian panggung visual, ikon pixel, transisi, dan narasi lisan.
 
 ATURAN WAJIB:
 1. ANTI-HALUSINASI: Gunakan HANYA fakta dari ringkasan materi di bawah.
-2. GAYA SKRIP INSTAGRAM EDUKASI YANG JELAS & TIDAK MEMBOSANKAN:
+2. BAHASA OUTPUT: Seluruh teks layar ("tahap", "label_atas", "kata_kunci_utama", "daftar_chip") dan "narasi" WAJIB ditulis dalam **{bahasa_target}** yang jernih, alami, dan menarik.
+3. GAYA SKRIP INSTAGRAM EDUKASI YANG JELAS & TIDAK MEMBOSANKAN:
    - Beat 1 ("stage_hook"): Hook pembuka 4-5 detik yang langsung bikin penasaran + sebut topik utama.
    - Beat 2..N-1 (WAJIB BERAGAM, DILARANG 2 beat bersebelahan memakai panggung yang sama!):
      * "stage_desk": Penjelasan konsep inti dengan gaya mentor di meja belajar.
@@ -2471,18 +2623,18 @@ ATURAN WAJIB:
      * "stage_versus": Perbandingan 2 sisi, sebelum-sesudah, atau sebab-akibat (isi 2-3 chip jelas).
      * "stage_diagram": Alur proses 3 langkah berurutan dari awal sampai hasil (WAJIB isi 3 chip!).
    - Beat terakhir ("stage_outro"): Penutup berkesan ("LEVEL UP!") + ajakan latihan di tab Kuis.
-3. DURASI & NARASI ("durasi_detik" & "narasi"):
-   - Tulis "narasi" Indonesia lisan yang hidup, jernih, penuh penekanan seperti Reels edukasi terbaik (12-22 kata per beat, tanpa simbol Markdown).
+4. DURASI & NARASI ("durasi_detik" & "narasi"):
+   - Tulis "narasi" lisan berbahasa **{bahasa_target}** yang hidup dan jelas (12-22 kata per beat, tanpa simbol Markdown).
    - Tetapkan "durasi_detik" (angka desimal 4.0 sampai 8.5) sesuai waktu tayang ideal beat tersebut.
-4. TEKS LAYAR SUPER RINGKAS (ANTI-TUMPUK):
+5. TEKS LAYAR SUPER RINGKAS (ANTI-TUMPUK):
    - "label_atas": maks 16 huruf HURUF BESAR.
    - "kata_kunci_utama": 2-3 kata HURUF BESAR (maks 20 huruf).
    - "daftar_chip": 2 sampai 3 kata kunci ringkas (maks 22 huruf per chip).
-5. IKON & ILUSTRASI MATERI ("ikon_pixel" & "visual_materi"):
+6. IKON & ILUSTRASI MATERI ("ikon_pixel" & "visual_materi"):
    - "ikon_pixel": pilih satu dari ["book","bolt","brain","leaf","flask","gear","globe","chart","trophy","spark"].
-   - "visual_materi": pilih ilustrasi animasi yang BENAR-BENAR menggambarkan isi materi pada beat itu (mis. jika membahas jantung/darah pilih "jantung", paru-paru "paru_napas", daun/klorofil "fotosintesis", otak/saraf "otak", sel/DNA "dna_sel", reaksi/molekul "atom_kimia", planet/orbit "tata_surya", rangkaian/energi "listrik_fisika", algoritma/AI "komputer_ai", kurva/uang "ekonomi_grafik", sejarah/peta "sejarah_peta", lainnya "buku_ilmu").
-6. TRANSISI ("aksi_visual"): pilih bergantian dari ["pixel_wipe","slide_push","cross_fade"].
-7. Kembalikan HANYA JSON valid tanpa teks tambahan.
+   - "visual_materi": pilih ilustrasi animasi yang BENAR-BENAR menggambarkan isi materi pada beat itu ("jantung", "paru_napas", "fotosintesis", "otak", "dna_sel", "atom_kimia", "tata_surya", "listrik_fisika", "komputer_ai", "ekonomi_grafik", "sejarah_peta", atau "buku_ilmu").
+7. TRANSISI ("aksi_visual"): pilih bergantian dari ["pixel_wipe","slide_push","cross_fade"].
+8. Kembalikan HANYA JSON valid tanpa teks tambahan.
 
 Format JSON persis:
 {{
@@ -2494,10 +2646,10 @@ Format JSON persis:
       "visual_materi": "jantung",
       "aksi_visual": "pixel_wipe",
       "durasi_detik": 4.8,
-      "label_atas": "HOOK BELAJAR",
-      "kata_kunci_utama": "TOPIK UTAMA",
-      "daftar_chip": ["INTI KONSEP", "ALUR CEPAT", "SIAP PAHAM"],
-      "narasi": "Pernah mikir gimana proses ini bisa kejadian cuma dalam hitungan detik?",
+      "label_atas": "HOOK",
+      "kata_kunci_utama": "MAIN TOPIC",
+      "daftar_chip": ["CORE IDEA", "KEY FLOW", "EXAM READY"],
+      "narasi": "Spoken narration in target language...",
       "pose": 2
     }}
   ]
@@ -2521,7 +2673,7 @@ RINGKASAN MATERI:
             if beats_ai:
                 return beats_ai, True
 
-    return _susun_skrip_video_instagram_fallback(teks_markdown, judul_topik, gaya), False
+    return _susun_skrip_video_instagram_fallback(teks_markdown, judul_topik, gaya, bahasa=bahasa), False
 
 
 def _gambar_kotak_pixel(
@@ -4225,6 +4377,7 @@ def buat_video_ringkasan(
     api_key: str = "",
     provider_name: str = "",
     model_name: str = "",
+    bahasa: str = "id",
 ) -> tuple[bytes | None, str | None, str, list[dict], bool]:
     """
     Membuat video Hi-Bit Pixel Art 540p 30 FPS (.mp4) dengan skrip ala Instagram sebagai patokan utama
@@ -4248,10 +4401,11 @@ def buat_video_ringkasan(
             api_key=api_key,
             provider_name=provider_name,
             model_name=model_name,
+            bahasa=bahasa,
         )
 
     if not scenes:
-        return None, "Ringkasan kosong sehingga video animasi tidak dapat dibuat.", "", [], False
+        return None, ("Summary is empty, cannot render video." if bahasa == "en" else "Ringkasan kosong sehingga video animasi tidak dapat dibuat."), "", [], False
 
     durasi_beat: list[float] | None = None
     info_suara = label_suara
@@ -4263,6 +4417,7 @@ def buat_video_ringkasan(
                 label_suara=label_suara,
                 ffmpeg_exe=ffmpeg_exe,
                 tmp_path=tmp_path,
+                bahasa=bahasa,
             )
             if err_audio or not wav_path or not durasi_beat:
                 return None, err_audio or "Gagal menyusun audio sesuai timeline skrip.", "", scenes, pakai_ai
@@ -5053,23 +5208,45 @@ def terapkan_gaya_antarmuka(is_dark: bool) -> None:
     )
 
 
-@st.dialog("Pengaturan penyedia & model")
+@st.dialog("Pengaturan / Settings")
 def tampilkan_dialog_pengaturan() -> None:
-    """Menampilkan modal pengaturan tema antarmuka, penyedia AI, pilihan model, dan API key."""
-    label_ke_mode = {"Otomatis": "System", "Terang": "Light", "Gelap": "Dark"}
+    """Menampilkan modal pengaturan bahasa, tema antarmuka, penyedia AI, model, dan API key lepas-pasang."""
+    lang = _bahasa_aktif()
+    bahasa_opsi = {"Indonesia": "id", "English": "en"}
+    bahasa_default = "English" if lang == "en" else "Indonesia"
+    bahasa_pilihan_label = st.segmented_control(
+        _tr("Bahasa aplikasi", "App language"),
+        options=list(bahasa_opsi.keys()),
+        default=bahasa_default,
+        selection_mode="single",
+        required=True,
+        key=f"ctrl_bahasa_dialog_{lang}",
+        help=_tr("Pilih bahasa tampilan antarmuka & respons AI.", "Choose UI display language and AI output language."),
+    )
+    bahasa_baru = bahasa_opsi.get(bahasa_pilihan_label or bahasa_default, lang)
+
+    label_ke_mode = (
+        {"Auto": "System", "Light": "Light", "Dark": "Dark"}
+        if lang == "en"
+        else {"Otomatis": "System", "Terang": "Light", "Gelap": "Dark"}
+    )
     mode_ke_label = {v: k for k, v in label_ke_mode.items()}
     tema_awal_label = mode_ke_label.get(
-        st.session_state.get("preferensi_tema_ui", "System"), "Otomatis"
+        st.session_state.get("preferensi_tema_ui", "System"),
+        "Auto" if lang == "en" else "Otomatis",
     )
 
     tema_pilihan_label = st.segmented_control(
-        "Tampilan antarmuka",
+        _tr("Tampilan antarmuka", "Interface theme"),
         options=list(label_ke_mode.keys()),
         default=tema_awal_label,
         selection_mode="single",
         required=True,
-        key="ctrl_tema_dialog",
-        help="Pilih mode Terang, Gelap, atau ikuti pengaturan perangkat secara otomatis.",
+        key=f"ctrl_tema_dialog_{lang}",
+        help=_tr(
+            "Pilih mode Terang, Gelap, atau ikuti pengaturan perangkat secara otomatis.",
+            "Choose Light, Dark, or follow your device setting automatically.",
+        ),
     )
     mode_tema_baru = label_ke_mode.get(tema_pilihan_label or tema_awal_label, "System")
 
@@ -5078,10 +5255,13 @@ def tampilkan_dialog_pengaturan() -> None:
         provider_sekarang = DAFTAR_PROVIDER[0]
 
     provider_pilihan = st.selectbox(
-        "Penyedia AI gratis",
+        _tr("Penyedia AI gratis", "Free AI provider"),
         options=DAFTAR_PROVIDER,
         index=DAFTAR_PROVIDER.index(provider_sekarang),
-        help="OpenRouter memakai auto-router model gratis (openrouter/free); Groq tersedia sebagai cadangan.",
+        help=_tr(
+            "OpenRouter memakai auto-router model gratis (openrouter/free); Groq tersedia sebagai cadangan.",
+            "OpenRouter uses a free model auto-router (openrouter/free); Groq is available as backup.",
+        ),
     )
 
     cfg = KONFIGURASI_PROVIDER[provider_pilihan]
@@ -5094,10 +5274,13 @@ def tampilkan_dialog_pengaturan() -> None:
     )
 
     model_pilihan = st.selectbox(
-        "Model AI",
+        _tr("Model AI", "AI model"),
         options=daftar_model,
         index=indeks_model,
-        help="Pilih model cadangan jika ingin mencoba variasi jawaban.",
+        help=_tr(
+            "Pilih model cadangan jika ingin mencoba variasi jawaban.",
+            "Choose a backup model to try different responses.",
+        ),
     )
 
     st.space("small")
@@ -5113,33 +5296,43 @@ def tampilkan_dialog_pengaturan() -> None:
             if len(kunci_lokal_tersimpan) > 10
             else "••••••"
         )
-        st.badge("API kustom terpasang", icon=":material/check_circle:", color="green")
+        st.badge(_tr("API kustom terpasang", "Custom API key active"), icon=":material/check_circle:", color="green")
         st.caption(
-            f"Memakai kunci kustom sesi ini (`{pratinjau}`). Tempel kunci baru di bawah untuk mengganti, "
-            "atau klik **Lepas API key** untuk mencopotnya."
+            _tr(
+                f"Memakai kunci kustom sesi ini (`{pratinjau}`). Tempel kunci baru di bawah untuk mengganti, atau klik **Lepas API key** untuk mencopotnya.",
+                f"Using custom session key (`{pratinjau}`). Paste a new key below to replace it, or click **Detach API key**.",
+            )
         )
     elif api_key_otomatis and not bawaan_dilepas:
-        st.badge("API bawaan aktif", icon=":material/check_circle:", color="green")
+        st.badge(_tr("API bawaan aktif", "Default API key active"), icon=":material/check_circle:", color="green")
         st.caption(
-            f"Sumber aktif: {sumber_key}. Kamu tetap bisa menempel API key lain di bawah untuk mengganti, "
-            "atau klik **Lepas API key** untuk mencopot sementara."
+            _tr(
+                f"Sumber aktif: {sumber_key}. Kamu tetap bisa menempel API key lain di bawah untuk mengganti, atau klik **Lepas API key** untuk mencopot sementara.",
+                f"Active source: {sumber_key}. Paste another API key below to override, or click **Detach API key**.",
+            )
         )
     else:
-        st.badge("API belum terpasang", icon=":material/vpn_key:", color="orange")
+        st.badge(_tr("API belum terpasang", "No API key set"), icon=":material/vpn_key:", color="orange")
         if api_key_otomatis and bawaan_dilepas:
             st.caption(
-                "API key bawaan sedang dilepas untuk sesi ini. Tempel API key baru di bawah "
-                "atau klik **Pakai kunci bawaan** untuk memasang kembali."
+                _tr(
+                    "API key bawaan sedang dilepas untuk sesi ini. Tempel API key baru di bawah atau klik **Pakai kunci bawaan** untuk memasang kembali.",
+                    "Default API key is detached for this session. Paste a new key below or click **Use default key**.",
+                )
             )
         else:
-            st.caption(f"{cfg['info_kunci']} [Buat API key gratis di sini]({cfg['tautan_kunci']})")
+            tautan_label = _tr("Buat API key gratis di sini", "Get a free API key here")
+            st.caption(f"{cfg['info_kunci']} [{tautan_label}]({cfg['tautan_kunci']})")
 
     input_kunci_lokal = st.text_input(
-        f"{cfg['label_kunci']} (lepas-pasang)",
+        _tr(f"{cfg['label_kunci']} (lepas-pasang)", f"API Key ({secret_key})"),
         value=kunci_lokal_tersimpan,
         type="password",
         placeholder=cfg["placeholder_kunci"],
-        help="Tempel API key baru untuk mengganti kunci aktif, atau kosongkan dan klik Simpan untuk mencopot kunci kustom.",
+        help=_tr(
+            "Tempel API key baru untuk mengganti kunci aktif, atau kosongkan dan klik Simpan untuk mencopot kunci kustom.",
+            "Paste a new API key to replace the active key, or clear and click Save to remove the custom key.",
+        ),
         key=f"dialog_key_{secret_key}_{versi_key}",
     )
 
@@ -5149,7 +5342,7 @@ def tampilkan_dialog_pengaturan() -> None:
         with st.container(horizontal=True, gap="small"):
             if kunci_sedang_aktif:
                 if st.button(
-                    "Lepas API key",
+                    _tr("Lepas API key", "Detach API key"),
                     icon=":material/link_off:",
                     type="secondary",
                     key=f"btn_lepas_key_{secret_key}",
@@ -5157,11 +5350,14 @@ def tampilkan_dialog_pengaturan() -> None:
                     st.session_state["api_keys_lokal"][secret_key] = ""
                     st.session_state["api_key_bawaan_dilepas"][secret_key] = True
                     st.session_state["dialog_key_versi"] = versi_key + 1
-                    st.toast("API key berhasil dilepas untuk sesi ini.", icon=":material/link_off:")
+                    st.toast(
+                        _tr("API key berhasil dilepas untuk sesi ini.", "API key detached for this session."),
+                        icon=":material/link_off:",
+                    )
                     st.rerun()
             if bisa_kembali_bawaan:
                 if st.button(
-                    "Pakai kunci bawaan",
+                    _tr("Pakai kunci bawaan", "Use default key"),
                     icon=":material/restart_alt:",
                     type="secondary",
                     key=f"btn_pakai_bawaan_{secret_key}",
@@ -5169,23 +5365,31 @@ def tampilkan_dialog_pengaturan() -> None:
                     st.session_state["api_keys_lokal"][secret_key] = ""
                     st.session_state["api_key_bawaan_dilepas"][secret_key] = False
                     st.session_state["dialog_key_versi"] = versi_key + 1
-                    st.toast("Kembali memakai API key bawaan.", icon=":material/check_circle:")
+                    st.toast(
+                        _tr("Kembali memakai API key bawaan.", "Switched back to default API key."),
+                        icon=":material/check_circle:",
+                    )
                     st.rerun()
 
-    with st.expander("Ruang lingkup versi 1", icon=":material/info:"):
+    with st.expander(_tr("Ruang lingkup versi 1", "Version 1 scope"), icon=":material/info:"):
         st.markdown(
-            "- **Fokus inti:** Ringkasan terstruktur, audio TTS, video Hi-Bit Pixel 30 FPS, kuis interaktif, dan penjelas konsep dari 1 sumber per sesi (PDF, web, YouTube, audio/video, atau teks).\n"
-            "- **Anti-halusinasi:** Jawaban bertumpu pada sumber yang kamu tambahkan.\n"
-            "- **Batasan V1:** Tanpa login akun, tanpa database permanen, dan tanpa OCR PDF hasil scan."
+            _tr(
+                "- **Fokus inti:** Ringkasan terstruktur, audio TTS, video Hi-Bit Pixel 30 FPS, kuis interaktif, dan penjelas konsep dari 1 sumber per sesi (PDF, web, YouTube, audio/video, atau teks).\n"
+                "- **Anti-halusinasi:** Jawaban bertumpu pada sumber yang kamu tambahkan.\n"
+                "- **Batasan V1:** Tanpa login akun, tanpa database permanen, dan tanpa OCR PDF hasil scan.",
+                "- **Core focus:** Structured summary, TTS audio, 30 FPS Hi-Bit Pixel video, interactive quiz, and concept explainer from 1 source per session (PDF, web, YouTube, audio/video, or text).\n"
+                "- **Grounded AI:** Responses rely strictly on your added source.\n"
+                "- **V1 limits:** No user login, no permanent database, and no OCR for scanned PDFs.",
+            )
         )
 
     konfirmasi_hapus_semua = bool(st.session_state.get("konfirmasi_hapus_semua", False))
     if konfirmasi_hapus_semua:
-        st.warning("Semua sesi riwayat & berkas media tersimpan akan dihapus. Lanjutkan?")
+        st.warning(_tr("Semua sesi riwayat & berkas media tersimpan akan dihapus. Lanjutkan?", "All saved history sessions and media files will be deleted. Continue?"))
         k1, k2 = st.columns(2, gap="small")
         with k1:
             if st.button(
-                "Ya, hapus semua",
+                _tr("Ya, hapus semua", "Yes, delete all"),
                 icon=":material/delete_forever:",
                 type="primary",
                 width="stretch",
@@ -5198,7 +5402,7 @@ def tampilkan_dialog_pengaturan() -> None:
                 st.rerun()
         with k2:
             if st.button(
-                "Batal",
+                _tr("Batal", "Cancel"),
                 type="secondary",
                 width="stretch",
                 key="btn_batal_hapus_semua",
@@ -5209,7 +5413,7 @@ def tampilkan_dialog_pengaturan() -> None:
         kolom_hapus, kolom_simpan = st.columns([1, 1.3], vertical_alignment="center")
         with kolom_hapus:
             if st.button(
-                "Hapus semua riwayat",
+                _tr("Hapus semua riwayat", "Clear all history"),
                 icon=":material/delete_sweep:",
                 type="tertiary",
                 width="stretch",
@@ -5220,13 +5424,14 @@ def tampilkan_dialog_pengaturan() -> None:
 
         with kolom_simpan:
             if st.button(
-                "Simpan pengaturan",
+                _tr("Simpan pengaturan", "Save settings"),
                 icon=":material/check:",
                 type="primary",
                 width="stretch",
                 key="btn_simpan_pengaturan",
             ):
                 tema_berubah = mode_tema_baru != st.session_state.get("preferensi_tema_ui", "System")
+                st.session_state["preferensi_bahasa_ui"] = bahasa_baru
                 st.session_state["provider_aktif"] = provider_pilihan
                 st.session_state["model_aktif"] = model_pilihan
                 kunci_baru = (input_kunci_lokal or "").strip()
@@ -5234,75 +5439,92 @@ def tampilkan_dialog_pengaturan() -> None:
                     st.session_state["api_keys_lokal"][secret_key] = kunci_baru
                     st.session_state["api_key_bawaan_dilepas"][secret_key] = False
                 elif kunci_lokal_tersimpan:
-                    # Jika pengguna mengosongkan kolom API kustom lalu klik Simpan, copot kunci kustom
                     st.session_state["api_keys_lokal"][secret_key] = ""
                 if tema_berubah:
                     _minta_ganti_tema(mode_tema_baru)
                 else:
                     _simpan_workspace_ke_disk()
-                st.toast("Pengaturan disimpan.", icon=":material/check_circle:")
+                st.toast(_tr("Pengaturan disimpan.", "Settings saved."), icon=":material/check_circle:")
                 st.rerun()
 
 
-@st.dialog("Tambahkan sumber belajar", width="large", icon=":material/library_add:")
+@st.dialog("Tambahkan sumber / Add source", width="large", icon=":material/library_add:")
 def tampilkan_dialog_sumber() -> None:
     """Modal input sumber untuk menambahkan 1 materi referensi (PDF/TXT/MD, tautan web/YouTube, audio/video, atau teks)."""
+    lang = _bahasa_aktif()
     daftar_sumber = st.session_state.get("daftar_sumber", [])
     sisa_slot = MAX_SUMBER - len(daftar_sumber)
 
     st.caption(
-        "Tambahkan 1 materi referensi per sesi (file PDF/teks, tautan artikel web/YouTube, audio/video, atau catatan langsung)."
+        _tr(
+            "Tambahkan 1 materi referensi per sesi (file PDF/teks, tautan artikel web/YouTube, audio/video, atau catatan langsung).",
+            "Add 1 study reference per session (PDF/text file, web/YouTube link, audio/video, or pasted notes).",
+        )
     )
 
     if sisa_slot <= 0:
         st.warning(
-            f"Kapasitas maksimal {MAX_SUMBER} sumber per sesi sudah terisi. "
-            "Hapus sumber di panel kanan terlebih dahulu jika ingin mengganti dengan sumber baru.",
-            title="Batas sumber tercapai",
+            _tr(
+                f"Kapasitas maksimal {MAX_SUMBER} sumber per sesi sudah terisi. "
+                "Hapus sumber di panel kanan terlebih dahulu jika ingin mengganti dengan sumber baru.",
+                f"Maximum capacity of {MAX_SUMBER} source per session is already filled. "
+                "Remove the source in the right panel first to replace it.",
+            ),
+            title=_tr("Batas sumber tercapai", "Source limit reached"),
             icon=":material/warning:",
         )
         st.progress(1.0)
-        st.caption(f"{len(daftar_sumber)}/{MAX_SUMBER} sumber ditambahkan")
+        st.caption(
+            f"{len(daftar_sumber)}/{MAX_SUMBER} " + _tr("sumber ditambahkan", "source added")
+        )
         return
 
+    opsi_mode = [
+        f":material/upload_file: {_tr('Upload file', 'Upload file')}",
+        f":material/language: {_tr('Situs web', 'Website')}",
+        f":material/play_circle: {_tr('Audio & Video', 'Audio & Video')}",
+        f":material/content_paste: {_tr('Teks disalin', 'Pasted text')}",
+    ]
     mode_sumber = st.segmented_control(
-        "Pilih jenis sumber",
-        options=[
-            ":material/upload_file: Upload file",
-            ":material/language: Situs web",
-            ":material/play_circle: Audio & Video",
-            ":material/content_paste: Teks disalin",
-        ],
-        default=":material/upload_file: Upload file",
+        _tr("Pilih jenis sumber", "Choose source type"),
+        options=opsi_mode,
+        default=opsi_mode[0],
         selection_mode="single",
         required=True,
-        key="mode_tambah_sumber_ctrl",
+        key=f"mode_tambah_sumber_ctrl_{lang}",
     )
-    mode_aktif = mode_sumber or ":material/upload_file: Upload file"
+    mode_aktif = mode_sumber or opsi_mode[0]
+    unit_kar = _tr("kar", "chars")
 
     # Mode 1: Upload 1 file (PDF berbasis teks, TXT, MD)
-    if "Upload file" in mode_aktif:
+    if mode_aktif == opsi_mode[0]:
         file_terpilih = st.file_uploader(
-            "Tarik lalu lepas 1 file atau klik untuk memilih",
+            _tr(
+                "Tarik lalu lepas 1 file atau klik untuk memilih",
+                "Drag and drop 1 file or click to browse",
+            ),
             type=["pdf", "txt", "md"],
             accept_multiple_files=False,
             key=f"dialog_uploader_{st.session_state.get('dialog_uploader_versi', 0)}",
-            help="Jenis file yang didukung: PDF berbasis teks, TXT, dan Markdown (.md).",
+            help=_tr(
+                "Jenis file yang didukung: PDF berbasis teks, TXT, dan Markdown (.md).",
+                "Supported formats: text-based PDF, TXT, and Markdown (.md).",
+            ),
         )
         if st.button(
-            "Tambahkan file terpilih",
+            _tr("Tambahkan file terpilih", "Add selected file"),
             icon=":material/add_circle:",
             type="primary",
             width="stretch",
             key="btn_proses_upload_sumber",
         ):
             if file_terpilih is None:
-                st.warning("Pilih satu file PDF, TXT, atau MD terlebih dahulu.")
+                st.warning(_tr("Pilih satu file PDF, TXT, atau MD terlebih dahulu.", "Please choose a PDF, TXT, or MD file first."))
             else:
                 berhasil_tambah = 0
                 for berkas in [file_terpilih]:
                     if len(st.session_state.get("daftar_sumber", [])) >= MAX_SUMBER:
-                        st.warning(f"Batas maksimal {MAX_SUMBER} sumber tercapai.")
+                        st.warning(_tr(f"Batas maksimal {MAX_SUMBER} sumber tercapai.", f"Maximum limit of {MAX_SUMBER} source reached."))
                         break
 
                     ekstensi = Path(berkas.name).suffix.lower()
@@ -5312,15 +5534,19 @@ def tampilkan_dialog_sumber() -> None:
                             st.error(f"**{berkas.name}**: {hasil_pdf['error']}")
                         elif hasil_pdf["is_scan"]:
                             st.warning(
-                                f"**{berkas.name}** tampaknya berupa PDF hasil scan tanpa lapisan teks "
-                                "(Versi 1 belum mendukung OCR). Gunakan mode **Teks disalin** untuk file ini."
+                                _tr(
+                                    f"**{berkas.name}** tampaknya berupa PDF hasil scan tanpa lapisan teks "
+                                    "(Versi 1 belum mendukung OCR). Gunakan mode **Teks disalin** untuk file ini.",
+                                    f"**{berkas.name}** looks like a scanned PDF without a text layer "
+                                    "(v1 does not support OCR yet). Use **Pasted text** for this file.",
+                                )
                             )
                         else:
                             tambah_sumber_ke_sesi(
                                 judul=berkas.name,
                                 tipe="pdf",
                                 teks=hasil_pdf["teks"],
-                                meta=f"PDF · {hasil_pdf['halaman_terbaca']} hal · {_format_angka_id(len(hasil_pdf['teks']))} kar",
+                                meta=f"PDF · {hasil_pdf['halaman_terbaca']} {_tr('hal', 'pp')} · {_format_angka_id(len(hasil_pdf['teks']))} {unit_kar}",
                             )
                             berhasil_tambah += 1
                     else:
@@ -5333,31 +5559,36 @@ def tampilkan_dialog_sumber() -> None:
 
                         teks_berkas = teks_berkas.strip()
                         if not teks_berkas:
-                            st.warning(f"**{berkas.name}** kosong dan tidak memiliki teks.")
+                            st.warning(
+                                _tr(
+                                    f"**{berkas.name}** kosong dan tidak memiliki teks.",
+                                    f"**{berkas.name}** is empty and contains no text.",
+                                )
+                            )
                         else:
                             tambah_sumber_ke_sesi(
                                 judul=berkas.name,
                                 tipe="file",
                                 teks=teks_berkas,
-                                meta=f"{ekstensi.upper().lstrip('.')} · {_format_angka_id(len(teks_berkas))} kar",
+                                meta=f"{ekstensi.upper().lstrip('.')} · {_format_angka_id(len(teks_berkas))} {unit_kar}",
                             )
                             berhasil_tambah += 1
 
                 if berhasil_tambah > 0:
                     st.session_state["dialog_uploader_versi"] += 1
                     simpan_sesi_aktif_ke_histori()
-                    st.toast("File berhasil ditambahkan ke sumber.", icon=":material/check_circle:")
+                    st.toast(_tr("File berhasil ditambahkan ke sumber.", "File added to sources."), icon=":material/check_circle:")
                     st.rerun()
 
     # Mode 2: Ambil teks dari 1 tautan situs web
-    elif "Situs web" in mode_aktif:
+    elif mode_aktif == opsi_mode[1]:
         url_tunggal = st.text_input(
-            "Masukkan tautan situs web",
-            placeholder="https://id.wikipedia.org/wiki/Fotosintesis",
+            _tr("Masukkan tautan situs web", "Enter website URL"),
+            placeholder="https://en.wikipedia.org/wiki/Photosynthesis" if lang == "en" else "https://id.wikipedia.org/wiki/Fotosintesis",
             key="input_url_sumber",
         )
         if st.button(
-            "Ambil & tambahkan dari web",
+            _tr("Ambil & tambahkan dari web", "Fetch & add from web"),
             icon=":material/travel_explore:",
             type="primary",
             width="stretch",
@@ -5365,13 +5596,13 @@ def tampilkan_dialog_sumber() -> None:
         ):
             daftar_url = [url_tunggal.strip()] if url_tunggal.strip() else []
             if not daftar_url:
-                st.warning("Masukkan minimal satu alamat URL halaman web.")
+                st.warning(_tr("Masukkan minimal satu alamat URL halaman web.", "Enter a valid website URL first."))
             else:
                 berhasil_web = 0
-                with st.spinner("Mengambil teks dari situs web…"):
+                with st.spinner(_tr("Mengambil teks dari situs web…", "Fetching text from website…")):
                     for tautan in daftar_url:
                         if len(st.session_state.get("daftar_sumber", [])) >= MAX_SUMBER:
-                            st.warning(f"Batas maksimal {MAX_SUMBER} sumber tercapai.")
+                            st.warning(_tr(f"Batas maksimal {MAX_SUMBER} sumber tercapai.", f"Maximum limit of {MAX_SUMBER} source reached."))
                             break
                         hasil_web = ambil_teks_dari_url(tautan)
                         if hasil_web["error"]:
@@ -5384,35 +5615,37 @@ def tampilkan_dialog_sumber() -> None:
                                 judul=hasil_web["judul"] or domain,
                                 tipe="web",
                                 teks=hasil_web["teks"],
-                                meta=f"Web ({domain}) · {_format_angka_id(len(hasil_web['teks']))} kar",
+                                meta=f"Web ({domain}) · {_format_angka_id(len(hasil_web['teks']))} {unit_kar}",
                             )
                             berhasil_web += 1
 
                 if berhasil_web > 0:
                     simpan_sesi_aktif_ke_histori()
-                    st.toast(f"{berhasil_web} sumber web berhasil ditambahkan.", icon=":material/check_circle:")
+                    st.toast(_tr("Sumber web berhasil ditambahkan.", "Web source added."), icon=":material/check_circle:")
                     st.rerun()
 
     # Mode 3: Sumber Audio & Video (link YouTube atau file audio/video singkat)
-    elif "Audio & Video" in mode_aktif:
+    elif mode_aktif == opsi_mode[2]:
         with st.container(border=True):
-            st.markdown("**:material/smart_display: Dari tautan video YouTube (gratis & cepat)**")
+            st.markdown(
+                f"**:material/smart_display: {_tr('Dari tautan video YouTube (gratis & cepat)', 'From YouTube video link (free & fast)')}**"
+            )
             url_yt = st.text_input(
-                "Masukkan tautan YouTube yang memiliki subtitle/CC",
-                placeholder="https://www.youtube.com/watch?v=… atau https://youtu.be/…",
+                _tr("Masukkan tautan YouTube yang memiliki subtitle/CC", "Enter a YouTube link with subtitles/CC"),
+                placeholder="https://www.youtube.com/watch?v=…",
                 key="input_youtube_sumber",
             )
             if st.button(
-                "Ambil transkrip video YouTube",
+                _tr("Ambil transkrip video YouTube", "Fetch YouTube transcript"),
                 icon=":material/subtitles:",
                 type="primary",
                 width="stretch",
                 key="btn_proses_yt_sumber",
             ):
                 if not url_yt.strip():
-                    st.warning("Tempel tautan video YouTube terlebih dahulu.")
+                    st.warning(_tr("Tempel tautan video YouTube terlebih dahulu.", "Paste a YouTube link first."))
                 else:
-                    with st.spinner("Mengambil transkrip video YouTube…"):
+                    with st.spinner(_tr("Mengambil transkrip video YouTube…", "Fetching YouTube transcript…")):
                         hasil_yt = ambil_transkrip_youtube(url_yt)
                     if hasil_yt["error"]:
                         st.error(hasil_yt["error"])
@@ -5421,39 +5654,52 @@ def tampilkan_dialog_sumber() -> None:
                             judul=hasil_yt["judul"],
                             tipe="video",
                             teks=hasil_yt["teks"],
-                            meta=f"YouTube · {_format_angka_id(len(hasil_yt['teks']))} kar",
+                            meta=f"YouTube · {_format_angka_id(len(hasil_yt['teks']))} {unit_kar}",
                         )
                         simpan_sesi_aktif_ke_histori()
-                        st.toast("Transkrip YouTube berhasil ditambahkan ke sumber!", icon=":material/check_circle:")
+                        st.toast(_tr("Transkrip YouTube berhasil ditambahkan ke sumber!", "YouTube transcript added to sources!"), icon=":material/check_circle:")
                         st.rerun()
 
         st.space("small")
         with st.container(border=True):
-            st.markdown("**:material/graphic_eq: Atau unggah file Audio / Video singkat (maks. 12 MB)**")
+            st.markdown(
+                f"**:material/graphic_eq: {_tr('Atau unggah file Audio / Video singkat (maks. 12 MB)', 'Or upload a short Audio / Video file (max 12 MB)')}**"
+            )
             st.caption(
-                "Audio/video akan dirangkum AI menjadi catatan teks agar bisa diringkas, dibuat kuis, dan ditanyakan."
+                _tr(
+                    "Audio/video akan dirangkum AI menjadi catatan teks agar bisa diringkas, dibuat kuis, dan ditanyakan.",
+                    "AI converts audio/video into text notes so you can summarize, quiz, and ask questions.",
+                )
             )
             file_media = st.file_uploader(
-                "Pilih file audio (.mp3, .wav, .m4a, .ogg) atau video (.mp4, .webm, .mov)",
+                _tr(
+                    "Pilih file audio (.mp3, .wav, .m4a, .ogg) atau video (.mp4, .webm, .mov)",
+                    "Choose an audio (.mp3, .wav, .m4a, .ogg) or video (.mp4, .webm, .mov) file",
+                ),
                 type=["mp3", "wav", "m4a", "ogg", "mp4", "webm", "mov"],
                 key=f"dialog_media_uploader_{st.session_state.get('dialog_uploader_versi', 0)}",
             )
             if st.button(
-                "Proses & ringkas media ke sumber",
+                _tr("Proses & ringkas media ke sumber", "Process & add media as source"),
                 icon=":material/auto_awesome:",
                 type="secondary",
                 width="stretch",
                 key="btn_proses_media_sumber",
             ):
                 if file_media is None:
-                    st.warning("Pilih file audio atau video terlebih dahulu.")
+                    st.warning(_tr("Pilih file audio atau video terlebih dahulu.", "Please choose an audio or video file first."))
                 else:
                     ekstensi = Path(file_media.name).suffix.lower().lstrip(".")
                     jenis = "audio" if ekstensi in {"mp3", "wav", "m4a", "ogg"} else "video"
                     api_key_aktif, provider_aktif, _ = ambil_konfigurasi_ai_aktif()
                     file_media.seek(0)
                     isi_bytes = file_media.read()
-                    with st.spinner(f"AI sedang menganalisis {jenis} `{file_media.name}`…"):
+                    with st.spinner(
+                        _tr(
+                            f"AI sedang menganalisis {jenis} `{file_media.name}`…",
+                            f"AI is analyzing {jenis} `{file_media.name}`…",
+                        )
+                    ):
                         sukses_m, hasil_m = proses_media_dengan_ai(
                             nama_file=file_media.name,
                             data_bytes=isi_bytes,
@@ -5468,28 +5714,34 @@ def tampilkan_dialog_sumber() -> None:
                             judul=file_media.name,
                             tipe=jenis,
                             teks=hasil_m,
-                            meta=f"{jenis.capitalize()} AI · {_format_angka_id(len(hasil_m))} kar",
+                            meta=f"{jenis.capitalize()} AI · {_format_angka_id(len(hasil_m))} {unit_kar}",
                         )
                         st.session_state["dialog_uploader_versi"] += 1
                         simpan_sesi_aktif_ke_histori()
-                        st.toast(f"Sumber {jenis} berhasil ditambahkan!", icon=":material/check_circle:")
+                        st.toast(_tr(f"Sumber {jenis} berhasil ditambahkan!", f"{jenis.capitalize()} source added!"), icon=":material/check_circle:")
                         st.rerun()
 
     # Mode 4: Teks yang disalin langsung
     else:
         judul_catatan = st.text_input(
-            "Judul sumber (opsional)",
-            placeholder="Contoh: Catatan Biologi Bab 3 — Fotosintesis",
+            _tr("Judul sumber (opsional)", "Source title (optional)"),
+            placeholder=_tr(
+                "Contoh: Catatan Biologi Bab 3 — Fotosintesis",
+                "Example: Biology Chapter 3 Notes — Photosynthesis",
+            ),
             key="input_judul_teks_sumber",
         )
         isi_catatan = st.text_area(
-            "Tempel teks catatan atau materi",
+            _tr("Tempel teks catatan atau materi", "Paste study notes or text"),
             height=165,
-            placeholder="Tempel ringkasan bab buku, materi dosen, atau catatan belajar kamu di sini…",
+            placeholder=_tr(
+                "Tempel ringkasan bab buku, materi dosen, atau catatan belajar kamu di sini…",
+                "Paste textbook chapters, lecture notes, or study material here…",
+            ),
             key="input_isi_teks_sumber",
         )
         if st.button(
-            "Tambahkan teks sebagai sumber",
+            _tr("Tambahkan teks sebagai sumber", "Add text as source"),
             icon=":material/note_add:",
             type="primary",
             width="stretch",
@@ -5497,25 +5749,25 @@ def tampilkan_dialog_sumber() -> None:
         ):
             isi_bersih = isi_catatan.strip()
             if not isi_bersih:
-                st.warning("Kotak teks catatan masih kosong.")
+                st.warning(_tr("Kotak teks catatan masih kosong.", "The text area is empty."))
             else:
                 judul_jadi = judul_catatan.strip() or (
-                    next((b.strip() for b in isi_bersih.splitlines() if b.strip()), "Catatan teks")
+                    next((b.strip() for b in isi_bersih.splitlines() if b.strip()), _tr("Catatan teks", "Text notes"))
                 )
                 tambah_sumber_ke_sesi(
                     judul=judul_jadi,
                     tipe="teks",
                     teks=isi_bersih,
-                    meta=f"Teks · {_format_angka_id(len(isi_bersih))} kar",
+                    meta=f"{_tr('Teks', 'Text')} · {_format_angka_id(len(isi_bersih))} {unit_kar}",
                 )
                 simpan_sesi_aktif_ke_histori()
-                st.toast("Catatan teks berhasil ditambahkan ke sumber.", icon=":material/check_circle:")
+                st.toast(_tr("Catatan teks berhasil ditambahkan ke sumber.", "Text notes added to sources."), icon=":material/check_circle:")
                 st.rerun()
 
     st.space("small")
     jumlah_kini = len(st.session_state.get("daftar_sumber", []))
     st.progress(min(jumlah_kini / MAX_SUMBER, 1.0))
-    st.caption(f"{jumlah_kini}/{MAX_SUMBER} sumber ditambahkan")
+    st.caption(f"{jumlah_kini}/{MAX_SUMBER} " + _tr("sumber ditambahkan", "source added"))
 
 
 # ==============================================================================
@@ -5541,7 +5793,7 @@ def render_sidebar(is_dark: bool) -> tuple[str, str, str]:
 
     with st.sidebar:
         if st.button(
-            "Percakapan baru",
+            _tr("Percakapan baru", "New chat"),
             icon=":material/add:",
             type="primary",
             width="stretch",
@@ -5560,17 +5812,19 @@ def render_sidebar(is_dark: bool) -> tuple[str, str, str]:
             horizontal_alignment="distribute",
             vertical_alignment="center",
         ):
-            st.caption(f"**Riwayat belajar ({len(daftar_sesi)})**")
+            st.caption(f"**{_tr('Riwayat belajar', 'Study history')} ({len(daftar_sesi)})**")
             if api_key_aktif:
-                st.badge("Siap", color="green")
+                st.badge(_tr("Siap", "Ready"), color="green")
             else:
-                st.badge("Butuh key", color="orange")
+                st.badge(_tr("Butuh key", "Key needed"), color="orange")
 
         with st.container(key="sidebar_histori_list", border=False):
             if not daftar_sesi:
                 st.caption(
-                    "Belum ada riwayat tersimpan. Buat ringkasan, kuis, atau tanya konsep "
-                    "agar sesi otomatis tersimpan di sini."
+                    _tr(
+                        "Belum ada riwayat tersimpan. Buat ringkasan, kuis, atau tanya konsep agar sesi otomatis tersimpan di sini.",
+                        "No saved history yet. Generate a summary, quiz, or concept guide to save this session here.",
+                    )
                 )
             else:
                 for sesi in daftar_sesi:
@@ -5592,16 +5846,16 @@ def render_sidebar(is_dark: bool) -> tuple[str, str, str]:
                             "",
                             icon=":material/close:",
                             type="tertiary",
-                            help="Hapus riwayat ini",
+                            help=_tr("Hapus riwayat ini", "Delete this session"),
                             key=f"btn_hapus_histori_{sesi['id']}",
                         ):
                             hapus_sesi_dari_histori(sesi["id"])
                             st.rerun()
 
         with st.container(key="sidebar_footer", border=False):
-            st.caption(f"Model aktif: `{model_aktif}`")
+            st.caption(f"{_tr('Model aktif', 'Active model')}: `{model_aktif}`")
             if st.button(
-                "Penyedia & Model",
+                _tr("Penyedia & Model", "Provider & Model"),
                 icon=":material/settings:",
                 type="secondary",
                 width="stretch",
@@ -5616,7 +5870,8 @@ def render_sidebar(is_dark: bool) -> tuple[str, str, str]:
 def render_hero_header(
     is_dark: bool, jumlah_sumber_aktif: int, panjang_karakter: int
 ) -> None:
-    """Menampilkan header utama lengkap dengan logo adaptif tema, status ringkas, & tombol Mode Terang/Gelap."""
+    """Menampilkan header utama lengkap dengan logo adaptif tema, status ringkas, pemilih bahasa, & Mode Terang/Gelap."""
+    lang = _bahasa_aktif()
     with st.container(key="hero_header_utama"):
         with st.container(
             horizontal=True,
@@ -5632,38 +5887,59 @@ def render_hero_header(
             with st.container(horizontal=True, vertical_alignment="center"):
                 if jumlah_sumber_aktif > 0:
                     st.badge(
-                        f"{jumlah_sumber_aktif} sumber aktif · {_format_angka_id(panjang_karakter)} kar",
+                        _tr(
+                            f"1 sumber aktif · {_format_angka_id(panjang_karakter)} kar",
+                            f"1 active source · {_format_angka_id(panjang_karakter)} chars",
+                        ),
                         icon=":material/check_circle:",
                         color="green",
                     )
                 else:
-                    st.badge("Belum ada sumber aktif", icon=":material/folder_open:", color="gray")
+                    st.badge(
+                        _tr("Belum ada sumber aktif", "No active source yet"),
+                        icon=":material/folder_open:",
+                        color="gray",
+                    )
 
                 if st.button(
-                    "Mode terang" if is_dark else "Mode gelap",
+                    "ID" if lang == "en" else "EN",
+                    icon=":material/translate:",
+                    type="secondary",
+                    key="btn_toggle_bahasa",
+                    help=_tr("Switch to English", "Ganti ke Bahasa Indonesia"),
+                ):
+                    _set_bahasa_ui("id" if lang == "en" else "en")
+                    st.rerun()
+
+                if st.button(
+                    _tr("Mode terang", "Light mode") if is_dark else _tr("Mode gelap", "Dark mode"),
                     icon=":material/light_mode:" if is_dark else ":material/dark_mode:",
                     type="secondary",
                     key="btn_toggle_tema",
-                    help="Ganti antara tema terang dan tema gelap",
+                    help=_tr("Ganti antara tema terang dan tema gelap", "Switch between light and dark theme"),
                 ):
                     _minta_ganti_tema("Light" if is_dark else "Dark")
                     st.rerun()
 
         st.caption(
-            "Asisten belajar berbasis sumbermu sendiri — ringkasan terstruktur, narasi audio, "
-            "video motion grafis 30 FPS, kuis latihan, dan penjelas konsep."
+            _tr(
+                "Asisten belajar berbasis sumbermu sendiri — ringkasan terstruktur, narasi audio, video Hi-Bit Pixel 30 FPS, kuis latihan, dan penjelas konsep.",
+                "Source-grounded study assistant — structured summaries, neural audio, 30 FPS Hi-Bit Pixel video, practice quizzes, and concept explainer.",
+            )
         )
 
 
 def render_panel_sumber_kanan() -> None:
     """
-    Merender panel kanan yang menampilkan daftar sumber beserta tombol Tambahkan sumber.
-    Maksimal 1 sumber dapat aktif dalam satu waktu agar pemakaian token dan fokus AI optimal.
+    Merender panel kanan yang menampilkan 1 sumber aktif tanpa checkbox (otomatis aktif)
+    beserta tombol Tambahkan sumber dan Kosongkan.
     """
     daftar_sumber = st.session_state.get("daftar_sumber", [])
     _pastikan_maksimal_satu_sumber_aktif(daftar_sumber)
     jumlah_total = len(daftar_sumber)
-    jumlah_aktif = 1 if any(s.get("aktif", False) for s in daftar_sumber) else 0
+    jumlah_aktif = 1 if jumlah_total > 0 else 0
+    for s in daftar_sumber:
+        s["aktif"] = True
 
     ikon_tipe = {
         "pdf": ":material/picture_as_pdf:",
@@ -5680,59 +5956,52 @@ def render_panel_sumber_kanan() -> None:
             horizontal_alignment="distribute",
             vertical_alignment="center",
         ):
-            st.subheader("Sumber", icon=":material/library_books:")
+            st.subheader(_tr("Sumber", "Source"), icon=":material/library_books:")
             st.badge(
-                f"{jumlah_aktif}/1 aktif",
+                f"{jumlah_aktif}/1 {_tr('aktif', 'active')}",
                 color="green" if jumlah_aktif > 0 else "gray",
             )
 
-        st.caption("Pilih 1 sumber aktif sebagai rujukan AI agar pemakaian token tetap hemat & utuh.")
+        st.caption(
+            _tr(
+                "1 sumber per sesi agar analisis AI tetap utuh dan hemat token.",
+                "1 source per session to keep AI analysis accurate and token-efficient.",
+            )
+        )
 
         if not daftar_sumber:
             with st.container(border=True):
                 st.caption(
-                    "Belum ada sumber materi. Klik **Tambahkan sumber** di bawah "
-                    "untuk mengunggah PDF, tautan web/YouTube, atau catatan teks."
+                    _tr(
+                        "Belum ada sumber materi. Klik **Tambahkan sumber** di bawah untuk mengunggah PDF, tautan web/YouTube, atau catatan teks.",
+                        "No study source added yet. Click **Add source** below to upload a PDF, web/YouTube link, or paste notes.",
+                    )
                 )
         else:
-            chk_versi = int(st.session_state.get("chk_sumber_versi", 0))
             for sumber in daftar_sumber:
                 sid = sumber["id"]
                 ikon = ikon_tipe.get(sumber.get("tipe", "teks"), ":material/description:")
                 with st.container(border=True):
-                    kolom_cek, kolom_del = st.columns([5.5, 1], vertical_alignment="center", gap="small")
-                    with kolom_cek:
-                        aktif_lama = bool(sumber.get("aktif", False))
-                        aktif_baru = st.checkbox(
-                            sumber["judul"],
-                            value=aktif_lama,
-                            key=f"chk_sumber_{sid}_{chk_versi}",
-                        )
-                        if aktif_baru != aktif_lama:
-                            if aktif_baru:
-                                _pastikan_maksimal_satu_sumber_aktif(daftar_sumber, prioritas_id=sid)
-                            else:
-                                sumber["aktif"] = False
-                            st.session_state["chk_sumber_versi"] = chk_versi + 1
-                            simpan_sesi_aktif_ke_histori()
-                            st.rerun()
+                    kolom_judul, kolom_del = st.columns([5.5, 1], vertical_alignment="center", gap="small")
+                    with kolom_judul:
+                        st.markdown(f"{ikon} **{sumber['judul']}**")
                     with kolom_del:
                         if st.button(
                             "",
                             icon=":material/close:",
                             type="tertiary",
-                            help="Hapus sumber ini",
+                            help=_tr("Hapus sumber ini", "Remove this source"),
                             key=f"btn_hapus_sumber_{sid}",
                         ):
                             hapus_sumber(sid)
                             simpan_sesi_aktif_ke_histori()
                             st.rerun()
 
-                    st.caption(f"{ikon} {sumber.get('meta', '')}")
+                    st.caption(sumber.get("meta", ""))
 
         st.space("small")
         if st.button(
-            "Tambahkan sumber",
+            _tr("Tambahkan sumber", "Add source"),
             icon=":material/add:",
             type="primary",
             width="stretch",
@@ -5748,15 +6017,15 @@ def render_panel_sumber_kanan() -> None:
                 horizontal_alignment="distribute",
                 vertical_alignment="center",
             ):
-                st.caption("Hapus semua sumber?")
+                st.caption(_tr("Hapus sumber?", "Remove source?"))
                 with st.container(horizontal=True, vertical_alignment="center"):
-                    if st.button("Ya", type="primary", key="btn_ya_kosongkan_sumber"):
+                    if st.button(_tr("Ya", "Yes"), type="primary", key="btn_ya_kosongkan_sumber"):
                         st.session_state["konfirmasi_kosongkan_sumber"] = False
                         for s in list(daftar_sumber):
                             hapus_sumber(s["id"])
                         simpan_sesi_aktif_ke_histori()
                         st.rerun()
-                    if st.button("Batal", type="tertiary", key="btn_batal_kosongkan_sumber"):
+                    if st.button(_tr("Batal", "Cancel"), type="tertiary", key="btn_batal_kosongkan_sumber"):
                         st.session_state["konfirmasi_kosongkan_sumber"] = False
                         st.rerun()
         else:
@@ -5765,10 +6034,12 @@ def render_panel_sumber_kanan() -> None:
                 horizontal_alignment="distribute",
                 vertical_alignment="center",
             ):
-                st.caption(f"Kapasitas {jumlah_total}/{MAX_SUMBER} sumber")
+                st.caption(
+                    f"{_tr('Kapasitas', 'Capacity')} {jumlah_total}/{MAX_SUMBER} {_tr('sumber', 'source')}"
+                )
                 if jumlah_total > 0:
                     if st.button(
-                        "Kosongkan",
+                        _tr("Kosongkan", "Clear"),
                         type="tertiary",
                         key="btn_kosongkan_sumber",
                     ):
@@ -5786,8 +6057,9 @@ def _jalankan_audio_ringkasan(
     paksa_ulang: bool = False,
 ) -> None:
     """Mengambil audio dari cache workspace atau membuat narasi per-scene baru lalu menyimpannya."""
+    lang = _bahasa_aktif()
     r_hash = _hash_teks(teks_ringkasan)
-    kunci_a = f"{r_hash}:{suara_aktif}"
+    kunci_a = f"{r_hash}:{lang}:{suara_aktif}"
     audio_cache = st.session_state.get("audio_cache", {})
     entri_ada = audio_cache.get(kunci_a)
 
@@ -5800,18 +6072,29 @@ def _jalankan_audio_ringkasan(
             st.session_state["ringkasan_audio_suara"] = suara_aktif
             st.session_state["ringkasan_audio_durasi_scene"] = deepcopy(entri_ada.get("durasi_scene"))
             simpan_sesi_aktif_ke_histori()
-            st.toast("Audio dimuat dari cache tersimpan (tanpa render ulang)!", icon=":material/bolt:")
+            st.toast(
+                _tr(
+                    "Audio dimuat dari cache tersimpan (tanpa render ulang)!",
+                    "Audio loaded from saved cache!",
+                ),
+                icon=":material/bolt:",
+            )
             return
 
     daftar_src = st.session_state.get("daftar_sumber", [])
-    judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
+    judul_topik = daftar_src[0]["judul"] if daftar_src else _tr("Ringkasan Materi Belajar", "Study Summary")
     sb_cache = st.session_state.get("storyboard_cache", {})
-    sb_simpan = None if paksa_ulang else (sb_cache.get(r_hash) or st.session_state.get("ringkasan_storyboard"))
+    sb_key = f"{r_hash}:{lang}"
+    sb_simpan = None if paksa_ulang else sb_cache.get(sb_key)
 
-    with st.spinner(f"Menyusun naskah & suara voice over ({suara_aktif})…"):
+    with st.spinner(
+        _tr(
+            f"Menyusun naskah & suara voice over ({suara_aktif})…",
+            f"Generating voice-over script & audio ({suara_aktif})…",
+        )
+    ):
         if sb_simpan and sb_simpan.get("scenes"):
             scenes_vo = sb_simpan["scenes"]
-            pakai_ai_vo = bool(sb_simpan.get("pakai_ai", False))
         else:
             scenes_vo, pakai_ai_vo = buat_storyboard_motion_ai(
                 teks_markdown=teks_ringkasan,
@@ -5820,18 +6103,19 @@ def _jalankan_audio_ringkasan(
                 api_key=api_key,
                 provider_name=provider_name,
                 model_name=model_name,
+                bahasa=lang,
             )
             sb_obj = {"scenes": scenes_vo, "pakai_ai": pakai_ai_vo}
             st.session_state["ringkasan_storyboard"] = sb_obj
-            sb_cache[r_hash] = sb_obj
+            sb_cache[sb_key] = sb_obj
             st.session_state["storyboard_cache"] = sb_cache
 
         audio_bytes, durasi_scene, err_audio, info_suara = buat_audio_per_scene_dan_gabung(
-            scenes_vo, suara_aktif
+            scenes_vo, suara_aktif, bahasa=lang
         )
 
     if err_audio or not audio_bytes:
-        st.error(err_audio or "Gagal membuat audio voice over.")
+        st.error(err_audio or _tr("Gagal membuat audio voice over.", "Failed to generate voice-over audio."))
         return
 
     nama_file = _simpan_media_workspace(audio_bytes, "audio", _hash_teks(kunci_a), "mp3")
@@ -5860,8 +6144,9 @@ def _jalankan_video_ringkasan(
     paksa_ulang: bool = False,
 ) -> None:
     """Mengambil video Hi-Bit Pixel dari cache atau merender dengan patokan skrip video tersembunyi."""
+    lang = _bahasa_aktif()
     r_hash = _hash_teks(teks_ringkasan)
-    kunci_v = f"{r_hash}:{suara_aktif}"
+    kunci_v = f"{r_hash}:{lang}:{suara_aktif}"
     video_cache = st.session_state.get("video_cache", {})
     entri_v = video_cache.get(kunci_v)
 
@@ -5873,15 +6158,25 @@ def _jalankan_video_ringkasan(
             st.session_state["ringkasan_video_info"] = entri_v.get("info")
             st.session_state["ringkasan_video_suara"] = suara_aktif
             simpan_sesi_aktif_ke_histori()
-            st.toast("Video dimuat dari cache tersimpan (tanpa render ulang)!", icon=":material/bolt:")
+            st.toast(
+                _tr(
+                    "Video dimuat dari cache tersimpan (tanpa render ulang)!",
+                    "Video loaded from saved cache!",
+                ),
+                icon=":material/bolt:",
+            )
             return
 
     daftar_src = st.session_state.get("daftar_sumber", [])
-    judul_topik = daftar_src[0]["judul"] if daftar_src else "Ringkasan Materi Belajar"
+    judul_topik = daftar_src[0]["judul"] if daftar_src else _tr("Ringkasan Materi Belajar", "Study Summary")
     vscript_cache = st.session_state.get("video_script_cache", {})
-    skrip_simpan = (None if paksa_ulang else vscript_cache.get(r_hash)) or {}
+    vscript_key = f"{r_hash}:{lang}"
+    skrip_simpan = (None if paksa_ulang else vscript_cache.get(vscript_key)) or {}
 
-    pesan_proses = f"Menyusun skrip visual & merender video Hi-Bit Pixel 30 FPS ({suara_aktif})…"
+    pesan_proses = _tr(
+        f"Menyusun skrip visual & merender video Hi-Bit Pixel 30 FPS ({suara_aktif})…",
+        f"Building visual script & rendering Hi-Bit Pixel 30 FPS video ({suara_aktif})…",
+    )
     with st.spinner(pesan_proses):
         (
             mp4_bytes,
@@ -5899,10 +6194,11 @@ def _jalankan_video_ringkasan(
             api_key=api_key,
             provider_name=provider_name,
             model_name=model_name,
+            bahasa=lang,
         )
 
     if err_video or not mp4_bytes:
-        st.error(err_video or "Gagal merender video Hi-Bit Pixel.")
+        st.error(err_video or _tr("Gagal merender video Hi-Bit Pixel.", "Failed to render Hi-Bit Pixel video."))
         return
 
     nama_v = _simpan_media_workspace(mp4_bytes, "video", _hash_teks(kunci_v), "mp4")
@@ -5919,62 +6215,97 @@ def _jalankan_video_ringkasan(
 
     if skrip_dipakai:
         # Disimpan diam-diam di cache tersembunyi untuk pemakaian suara lain, tidak pernah ditampilkan di UI
-        vscript_cache[r_hash] = {"scenes": skrip_dipakai, "pakai_ai": pakai_ai_skrip}
+        vscript_cache[vscript_key] = {"scenes": skrip_dipakai, "pakai_ai": pakai_ai_skrip}
         st.session_state["video_script_cache"] = vscript_cache
 
     simpan_sesi_aktif_ke_histori()
-    st.toast("Video Hi-Bit Pixel 30 FPS siap ditonton!", icon=":material/movie:")
+    st.toast(
+        _tr("Video Hi-Bit Pixel 30 FPS siap ditonton!", "Hi-Bit Pixel 30 FPS video is ready!"),
+        icon=":material/movie:",
+    )
 
 
 def render_tab_ringkasan(
     materi: str, api_key: str, provider_name: str, model_name: str
 ) -> None:
     """Merender Tab 1: Ringkasan catatan dengan cache anti-render ulang, audio, dan video 30 FPS."""
+    lang = _bahasa_aktif()
+    gaya_opsi_en = {"Ringkas": "Concise", "Mendalam": "In-depth", "Siap ujian": "Exam-ready"}
+    gaya_dari_en = {v: k for k, v in gaya_opsi_en.items()}
     panduan_gaya = {
-        "Ringkas": "Padat, langsung ke inti pembahasan, dan mudah dibaca dalam 1–2 menit.",
-        "Mendalam": "Menjelaskan hubungan antar konsep secara menyeluruh dengan detail penting dari materi.",
-        "Siap ujian": "Menonjolkan konsep yang sering diujikan, perbandingan penting, dan hal wajib diingat.",
+        "Ringkas": _tr(
+            "Padat, langsung ke inti pembahasan, dan mudah dibaca dalam 1–2 menit.",
+            "Tight, straight to the core ideas, and readable in 1–2 minutes.",
+        ),
+        "Mendalam": _tr(
+            "Menjelaskan hubungan antar konsep secara menyeluruh dengan detail penting dari materi.",
+            "Explains how concepts connect thoroughly while keeping essential details.",
+        ),
+        "Siap ujian": _tr(
+            "Menonjolkan konsep yang sering diujikan, perbandingan penting, dan hal wajib diingat.",
+            "Highlights frequently tested concepts, key comparisons, and must-remember facts.",
+        ),
     }
 
     with st.container(border=True):
-        st.subheader("Ringkasan catatan terstruktur", icon=":material/description:")
-        st.caption("Ubah sumber belajar menjadi satu catatan belajar rapi dengan struktur tetap siap unduh.")
+        st.subheader(
+            _tr("Ringkasan catatan terstruktur", "Structured study summary"),
+            icon=":material/description:",
+        )
+        st.caption(
+            _tr(
+                "Ubah sumber belajar menjadi satu catatan belajar rapi dengan struktur tetap siap unduh.",
+                "Turn your study material into clean, consistently structured notes ready to download.",
+            )
+        )
 
         kolom_gaya, kolom_tombol = st.columns([3, 1.25], vertical_alignment="bottom")
         with kolom_gaya:
-            gaya_ringkasan = st.segmented_control(
-                "Pilih gaya ringkasan",
-                options=list(panduan_gaya.keys()),
-                default="Ringkas",
+            opsi_tampil = [gaya_opsi_en[k] for k in panduan_gaya] if lang == "en" else list(panduan_gaya.keys())
+            gaya_pilihan = st.segmented_control(
+                _tr("Pilih gaya ringkasan", "Choose summary style"),
+                options=opsi_tampil,
+                default=opsi_tampil[0],
                 selection_mode="single",
                 required=True,
-                key="gaya_ringkasan_ctrl",
+                key=f"gaya_ringkasan_ctrl_{lang}",
             )
         with kolom_tombol:
             klik_ringkas = st.button(
-                "Buat ringkasan",
+                _tr("Buat ringkasan", "Generate summary"),
                 icon=":material/auto_awesome:",
                 type="primary",
                 width="stretch",
                 key="btn_buat_ringkasan",
             )
 
-        gaya_aktif = gaya_ringkasan or "Ringkas"
-        st.caption(f"Fokus gaya **{gaya_aktif}**: {panduan_gaya[gaya_aktif]}")
+        gaya_tampil = gaya_pilihan or opsi_tampil[0]
+        gaya_aktif = gaya_dari_en.get(gaya_tampil, gaya_tampil)
+        st.caption(
+            _tr(
+                f"Fokus gaya **{gaya_tampil}**: {panduan_gaya[gaya_aktif]}",
+                f"**{gaya_tampil}** focus: {panduan_gaya[gaya_aktif]}",
+            )
+        )
 
     paksa_ulang_ringkasan = bool(st.session_state.pop("_paksa_ulang_ringkasan", False))
     if klik_ringkas or paksa_ulang_ringkasan:
         if not materi:
             st.warning(
-                "Klik tombol **Tambahkan sumber** di panel kanan dan pastikan minimal satu sumber dicentang aktif.",
-                title="Belum ada sumber materi aktif",
+                _tr(
+                    "Klik tombol **Tambahkan sumber** di panel kanan untuk menambahkan 1 sumber belajar.",
+                    "Click **Add source** in the right panel to add a study source first.",
+                ),
+                title=_tr("Belum ada sumber materi aktif", "No active study source"),
                 icon=":material/warning:",
             )
         else:
             materi_hash = _hash_teks(materi)
-            kunci_r = f"{materi_hash}:{gaya_aktif}"
+            kunci_r = f"{materi_hash}:{gaya_aktif}:{lang}"
             ringkasan_cache = st.session_state.get("ringkasan_cache", {})
-            entri_r = ringkasan_cache.get(kunci_r)
+            entri_r = ringkasan_cache.get(kunci_r) or (
+                ringkasan_cache.get(f"{materi_hash}:{gaya_aktif}") if lang == "id" else None
+            )
 
             if not paksa_ulang_ringkasan and isinstance(entri_r, dict) and entri_r.get("hasil"):
                 st.session_state["ringkasan_hasil"] = entri_r["hasil"]
@@ -5983,15 +6314,46 @@ def render_tab_ringkasan(
                 st.session_state["ringkasan_materi_hash"] = materi_hash
                 _sinkronkan_media_untuk_ringkasan_aktif()
                 simpan_sesi_aktif_ke_histori()
-                st.toast("Ringkasan dimuat dari cache tersimpan (tanpa generate ulang)!", icon=":material/bolt:")
+                st.toast(
+                    _tr(
+                        "Ringkasan dimuat dari cache tersimpan (tanpa generate ulang)!",
+                        "Summary loaded from saved cache!",
+                    ),
+                    icon=":material/bolt:",
+                )
             elif not api_key:
                 st.warning(
-                    "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
-                    title="API key belum diisi",
+                    _tr(
+                        "Klik tombol **Pengaturan** di bagian bawah sidebar kiri untuk memasukkan API key.",
+                        "Click **Settings** at the bottom of the left sidebar to enter your API key.",
+                    ),
+                    title=_tr("API key belum diisi", "API key missing"),
                     icon=":material/key:",
                 )
             else:
-                prompt = f"""Tugas: Buat ringkasan materi belajar dalam Bahasa Indonesia berdasarkan HANYA pada teks sumber-sumber materi di bawah ini.
+                if lang == "en":
+                    prompt = f"""Task: Write a structured study summary in English based ONLY on the source material below.
+
+Strict rules:
+1. Never invent facts or formulas not present in the source material (zero hallucination).
+2. Summary style: {gaya_tampil} ({panduan_gaya[gaya_aktif]}).
+3. Use Markdown with EXACTLY these three section headings:
+## Main Takeaways
+(Write 1-2 short paragraphs summarizing the big picture.)
+
+## Key Points
+(Write bullet points `-` covering key facts, concepts, or steps from the material.)
+
+## Key Terms
+(Write important terms and brief definitions in `- **Term**: Explanation` format.)
+
+STUDY MATERIAL:
+\"\"\"
+{materi}
+\"\"\"
+"""
+                else:
+                    prompt = f"""Tugas: Buat ringkasan materi belajar dalam Bahasa Indonesia berdasarkan HANYA pada teks sumber-sumber materi di bawah ini.
 
 Aturan wajib:
 1. Jangan mengarang fakta atau rumus yang tidak ada di dalam sumber materi (anti-halusinasi).
@@ -6012,7 +6374,7 @@ MATERI BELAJAR:
 {materi}
 \"\"\"
 """
-                with st.spinner("Merangkum seluruh sumber aktif…"):
+                with st.spinner(_tr("Merangkum sumber aktif…", "Summarizing active source…")):
                     sukses, hasil = panggil_ai(
                         prompt=prompt,
                         api_key=api_key,
@@ -6046,20 +6408,24 @@ MATERI BELAJAR:
                     st.session_state["ringkasan_video_info"] = None
                     st.session_state["ringkasan_video_suara"] = None
                     simpan_sesi_aktif_ke_histori()
-                    st.toast("Ringkasan catatan selesai dibuat!", icon=":material/check_circle:")
+                    st.toast(_tr("Ringkasan catatan selesai dibuat!", "Summary ready!"), icon=":material/check_circle:")
                 else:
-                    st.error(hasil, title="Gagal membuat ringkasan", icon=":material/error:")
+                    st.error(hasil, title=_tr("Gagal membuat ringkasan", "Failed to generate summary"), icon=":material/error:")
 
     if st.session_state.get("ringkasan_hasil"):
         gaya_tersimpan = st.session_state.get("ringkasan_gaya", "-")
+        gaya_badge = gaya_opsi_en.get(gaya_tersimpan, gaya_tersimpan) if lang == "en" else gaya_tersimpan
         waktu_tersimpan = st.session_state.get("ringkasan_waktu", "-")
         teks_ringkasan_aktif = st.session_state["ringkasan_hasil"]
         konten_unduh = (
-            f"# Ringkasan Belajar StudyBuddy AI\n"
-            f"- Gaya: {gaya_tersimpan}\n"
-            f"- Waktu: {waktu_tersimpan}\n\n"
+            f"# {_tr('Ringkasan Belajar', 'Study Summary')} — StudyBuddy AI\n"
+            f"- {_tr('Gaya', 'Style')}: {gaya_badge}\n"
+            f"- {_tr('Waktu', 'Created')}: {waktu_tersimpan}\n\n"
             f"{teks_ringkasan_aktif}\n"
         )
+
+        peta_suara = PILIHAN_SUARA_AUDIO_EN if lang == "en" else PILIHAN_SUARA_AUDIO
+        opsi_suara = list(peta_suara.keys())
 
         with st.container(border=True):
             with st.container(
@@ -6068,32 +6434,32 @@ MATERI BELAJAR:
                 vertical_alignment="center",
             ):
                 with st.container(horizontal=True, vertical_alignment="center"):
-                    st.badge(gaya_tersimpan, icon=":material/style:", color="primary")
-                    st.caption(f"Dibuat pada {waktu_tersimpan}")
+                    st.badge(gaya_badge, icon=":material/style:", color="primary")
+                    st.caption(_tr(f"Dibuat pada {waktu_tersimpan}", f"Created {waktu_tersimpan}"))
                     if st.button(
-                        "Buat ulang",
+                        _tr("Buat ulang", "Regenerate"),
                         icon=":material/refresh:",
                         type="tertiary",
                         key="btn_buat_ulang_ringkasan",
-                        help="Minta AI membuat versi ringkasan baru",
+                        help=_tr("Minta AI membuat versi ringkasan baru", "Ask AI to generate a fresh summary"),
                     ):
                         st.session_state["_paksa_ulang_ringkasan"] = True
                         st.rerun()
                 with st.container(horizontal=True, vertical_alignment="center"):
                     suara_pilihan = st.segmented_control(
-                        "Suara audio",
-                        options=list(PILIHAN_SUARA_AUDIO.keys()),
-                        default="Gadis (Wanita)",
+                        _tr("Suara audio", "Voice"),
+                        options=opsi_suara,
+                        default=opsi_suara[0],
                         selection_mode="single",
                         required=True,
                         label_visibility="collapsed",
-                        key="pilihan_suara_ctrl",
+                        key=f"pilihan_suara_ctrl_{lang}",
                     )
-                    suara_aktif = suara_pilihan or "Gadis (Wanita)"
+                    suara_aktif = suara_pilihan or opsi_suara[0]
                     _sinkronkan_media_untuk_ringkasan_aktif(suara_aktif)
 
                     if st.button(
-                        "Dengarkan audio",
+                        _tr("Dengarkan audio", "Listen audio"),
                         icon=":material/volume_up:",
                         key="btn_audio_ringkasan",
                         width="content",
@@ -6108,7 +6474,7 @@ MATERI BELAJAR:
                             paksa_ulang=False,
                         )
                     if st.button(
-                        "Buat video",
+                        _tr("Buat video", "Create video"),
                         icon=":material/movie:",
                         key="btn_video_ringkasan",
                         width="content",
@@ -6123,9 +6489,9 @@ MATERI BELAJAR:
                             paksa_ulang=False,
                         )
                     st.download_button(
-                        label="Unduh (.md)",
+                        label=_tr("Unduh (.md)", "Download (.md)"),
                         data=konten_unduh.encode("utf-8"),
-                        file_name="ringkasan_studybuddy.md",
+                        file_name="studybuddy_summary.md" if lang == "en" else "ringkasan_studybuddy.md",
                         mime="text/markdown",
                         icon=":material/download:",
                         width="content",
@@ -6137,14 +6503,14 @@ MATERI BELAJAR:
                     horizontal_alignment="distribute",
                     vertical_alignment="center",
                 ):
-                    st.caption(st.session_state.get("ringkasan_audio_info") or "Audio ringkasan")
+                    st.caption(st.session_state.get("ringkasan_audio_info") or _tr("Audio ringkasan", "Summary audio"))
                     with st.container(horizontal=True, vertical_alignment="center"):
                         if st.button(
-                            "Render ulang",
+                            _tr("Render ulang", "Re-render"),
                             icon=":material/refresh:",
                             type="tertiary",
                             key="btn_ulang_audio",
-                            help="Buat ulang suara audio baru",
+                            help=_tr("Buat ulang suara audio baru", "Re-render audio voice-over"),
                         ):
                             _jalankan_audio_ringkasan(
                                 teks_ringkasan=teks_ringkasan_aktif,
@@ -6157,9 +6523,9 @@ MATERI BELAJAR:
                             )
                             st.rerun()
                         st.download_button(
-                            label="Unduh audio (.mp3)",
+                            label=_tr("Unduh audio (.mp3)", "Download audio (.mp3)"),
                             data=st.session_state["ringkasan_audio_bytes"],
-                            file_name="ringkasan_studybuddy.mp3",
+                            file_name="studybuddy_audio.mp3" if lang == "en" else "ringkasan_studybuddy.mp3",
                             mime="audio/mpeg",
                             icon=":material/audio_file:",
                             type="tertiary",
@@ -6169,7 +6535,7 @@ MATERI BELAJAR:
                 st.audio(
                     st.session_state["ringkasan_audio_bytes"],
                     format="audio/mp3",
-                    alt="Narasi audio ringkasan materi",
+                    alt=_tr("Narasi audio ringkasan materi", "Audio narration of study summary"),
                 )
 
             if st.session_state.get("ringkasan_video_bytes"):
@@ -6178,14 +6544,14 @@ MATERI BELAJAR:
                     horizontal_alignment="distribute",
                     vertical_alignment="center",
                 ):
-                    st.caption(st.session_state.get("ringkasan_video_info") or "Video motion grafis 30 FPS")
+                    st.caption(st.session_state.get("ringkasan_video_info") or _tr("Video motion grafis 30 FPS", "30 FPS motion video"))
                     with st.container(horizontal=True, vertical_alignment="center"):
                         if st.button(
-                            "Render ulang",
+                            _tr("Render ulang", "Re-render"),
                             icon=":material/refresh:",
                             type="tertiary",
                             key="btn_ulang_video",
-                            help="Render ulang video motion grafis baru",
+                            help=_tr("Render ulang video motion grafis baru", "Re-render explainer video"),
                         ):
                             _jalankan_video_ringkasan(
                                 teks_ringkasan=teks_ringkasan_aktif,
@@ -6198,9 +6564,9 @@ MATERI BELAJAR:
                             )
                             st.rerun()
                         st.download_button(
-                            label="Unduh video (.mp4)",
+                            label=_tr("Unduh video (.mp4)", "Download video (.mp4)"),
                             data=st.session_state["ringkasan_video_bytes"],
-                            file_name="video_ringkasan_studybuddy.mp4",
+                            file_name="studybuddy_video.mp4" if lang == "en" else "video_ringkasan_studybuddy.mp4",
                             mime="video/mp4",
                             icon=":material/video_file:",
                             type="tertiary",
@@ -6210,7 +6576,7 @@ MATERI BELAJAR:
                 st.video(
                     st.session_state["ringkasan_video_bytes"],
                     format="video/mp4",
-                    alt="Video motion grafis ringkasan materi",
+                    alt=_tr("Video motion grafis ringkasan materi", "Explainer video of study summary"),
                 )
 
             st.markdown(teks_ringkasan_aktif)
@@ -6220,46 +6586,68 @@ def render_tab_kuis(
     materi: str, api_key: str, provider_name: str, model_name: str
 ) -> None:
     """Merender Tab 2: Kuis latihan interaktif dengan JSON terstruktur, skor otomatis, dan pembahasan."""
+    lang = _bahasa_aktif()
+    level_opsi_en = {"Mudah": "Easy", "Sedang": "Medium", "Sulit": "Hard"}
+    level_dari_en = {v: k for k, v in level_opsi_en.items()}
+
     with st.container(border=True):
-        st.subheader("Kuis latihan interaktif", icon=":material/quiz:")
-        st.caption("Uji pemahamanmu langsung dari sumber aktif dengan soal pilihan ganda dan pembahasan otomatis.")
+        st.subheader(_tr("Kuis latihan interaktif", "Interactive practice quiz"), icon=":material/quiz:")
+        st.caption(
+            _tr(
+                "Uji pemahamanmu langsung dari sumber aktif dengan soal pilihan ganda dan pembahasan otomatis.",
+                "Test your understanding directly from the active source with multiple-choice questions and explanations.",
+            )
+        )
 
         kolom_jml, kolom_level, kolom_btn = st.columns([1.8, 2, 1.4], vertical_alignment="bottom")
         with kolom_jml:
-            jumlah_soal = st.slider("Jumlah soal", min_value=3, max_value=10, value=5, step=1)
+            jumlah_soal = st.slider(
+                _tr("Jumlah soal", "Questions"),
+                min_value=3,
+                max_value=10,
+                value=5,
+                step=1,
+            )
         with kolom_level:
+            opsi_level = ["Easy", "Medium", "Hard"] if lang == "en" else ["Mudah", "Sedang", "Sulit"]
             tingkat_kesulitan = st.segmented_control(
-                "Tingkat kesulitan",
-                options=["Mudah", "Sedang", "Sulit"],
-                default="Sedang",
+                _tr("Tingkat kesulitan", "Difficulty"),
+                options=opsi_level,
+                default=opsi_level[1],
                 selection_mode="single",
                 required=True,
-                key="kesulitan_kuis_ctrl",
+                key=f"kesulitan_kuis_ctrl_{lang}",
             )
         with kolom_btn:
             klik_buat_kuis = st.button(
-                "Buat kuis latihan",
+                _tr("Buat kuis latihan", "Generate quiz"),
                 icon=":material/play_arrow:",
                 type="primary",
                 width="stretch",
                 key="btn_buat_kuis",
             )
 
-    level_aktif = tingkat_kesulitan or "Sedang"
+    level_tampil = tingkat_kesulitan or opsi_level[1]
+    level_aktif = level_dari_en.get(level_tampil, level_tampil)
     paksa_ulang_kuis = bool(st.session_state.pop("_paksa_ulang_kuis", False))
 
     if klik_buat_kuis or paksa_ulang_kuis:
         if not materi:
             st.warning(
-                "Klik tombol **Tambahkan sumber** di panel kanan dan pastikan minimal satu sumber dicentang aktif.",
-                title="Belum ada sumber materi aktif",
+                _tr(
+                    "Klik tombol **Tambahkan sumber** di panel kanan untuk menambahkan 1 sumber belajar.",
+                    "Click **Add source** in the right panel to add a study source first.",
+                ),
+                title=_tr("Belum ada sumber materi aktif", "No active study source"),
                 icon=":material/warning:",
             )
         else:
             materi_hash = _hash_teks(materi)
-            kunci_k = f"{materi_hash}:{jumlah_soal}:{level_aktif}"
+            kunci_k = f"{materi_hash}:{jumlah_soal}:{level_aktif}:{lang}"
             kuis_cache = st.session_state.get("kuis_cache", {})
-            entri_k = kuis_cache.get(kunci_k)
+            entri_k = kuis_cache.get(kunci_k) or (
+                kuis_cache.get(f"{materi_hash}:{jumlah_soal}:{level_aktif}") if lang == "id" else None
+            )
 
             if not paksa_ulang_kuis and isinstance(entri_k, dict) and entri_k.get("data"):
                 st.session_state["kuis_id"] += 1
@@ -6276,20 +6664,64 @@ def render_tab_kuis(
                     )
                 )
                 simpan_sesi_aktif_ke_histori()
-                st.toast("Kuis dimuat dari cache tersimpan (tanpa generate ulang)!", icon=":material/bolt:")
+                st.toast(
+                    _tr("Kuis dimuat dari cache tersimpan (tanpa generate ulang)!", "Quiz loaded from saved cache!"),
+                    icon=":material/bolt:",
+                )
             elif not api_key:
                 st.warning(
-                    "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
-                    title="API key belum diisi",
+                    _tr(
+                        "Klik tombol **Pengaturan** di bagian bawah sidebar kiri untuk memasukkan API key.",
+                        "Click **Settings** at the bottom of the left sidebar to enter your API key.",
+                    ),
+                    title=_tr("API key belum diisi", "API key missing"),
                     icon=":material/key:",
                 )
             else:
                 panduan_kesulitan = {
-                    "Mudah": "Menguji ingatan definisi dasar dan fakta eksplisit dalam materi.",
-                    "Sedang": "Menguji pemahaman konsep, hubungan sebab-akibat, dan contoh penerapan.",
-                    "Sulit": "Menguji analisis mendalam, perbandingan konsep, atau studi kasus berbasis materi.",
+                    "Mudah": _tr(
+                        "Menguji ingatan definisi dasar dan fakta eksplisit dalam materi.",
+                        "Tests basic definitions and explicit facts in the material.",
+                    ),
+                    "Sedang": _tr(
+                        "Menguji pemahaman konsep, hubungan sebab-akibat, dan contoh penerapan.",
+                        "Tests conceptual understanding, cause-and-effect, and practical examples.",
+                    ),
+                    "Sulit": _tr(
+                        "Menguji analisis mendalam, perbandingan konsep, atau studi kasus berbasis materi.",
+                        "Tests deep analysis, concept comparisons, or material-based case scenarios.",
+                    ),
                 }
-                prompt = f"""Buatlah tepat {jumlah_soal} soal pilihan ganda dalam Bahasa Indonesia dengan tingkat kesulitan "{level_aktif}" ({panduan_kesulitan[level_aktif]}) yang bersumber HANYA dari materi di bawah ini.
+                if lang == "en":
+                    prompt = f"""Create exactly {jumlah_soal} multiple-choice questions in English at difficulty "{level_tampil}" ({panduan_kesulitan[level_aktif]}) grounded ONLY in the study material below.
+
+Strict rules:
+1. Never ask about anything outside the provided material.
+2. Return ONLY a valid JSON object without introductory or closing text.
+3. Each question must have 4 options ("A", "B", "C", "D"), exactly 1 "jawaban_benar" ("A", "B", "C", or "D"), and a concise "pembahasan" explaining why the answer is right based on the material. All text values (questions, options, explanations) must be in clear English, keeping the exact JSON keys below:
+{{
+  "soal": [
+    {{
+      "pertanyaan": "Question text in English",
+      "pilihan": {{
+        "A": "Option A text",
+        "B": "Option B text",
+        "C": "Option C text",
+        "D": "Option D text"
+      }},
+      "jawaban_benar": "A",
+      "pembahasan": "Brief explanation in English based on the material."
+    }}
+  ]
+}}
+
+STUDY MATERIAL:
+\"\"\"
+{materi}
+\"\"\"
+"""
+                else:
+                    prompt = f"""Buatlah tepat {jumlah_soal} soal pilihan ganda dalam Bahasa Indonesia dengan tingkat kesulitan "{level_aktif}" ({panduan_kesulitan[level_aktif]}) yang bersumber HANYA dari materi di bawah ini.
 
 Aturan wajib:
 1. Jangan membuat pertanyaan di luar isi materi.
@@ -6318,7 +6750,12 @@ MATERI BELAJAR:
 {materi}
 \"\"\"
 """
-                with st.spinner(f"Menyusun {jumlah_soal} soal kuis ({level_aktif})…"):
+                with st.spinner(
+                    _tr(
+                        f"Menyusun {jumlah_soal} soal kuis ({level_tampil})…",
+                        f"Generating {jumlah_soal} quiz questions ({level_tampil})…",
+                    )
+                ):
                     sukses, hasil = panggil_ai(
                         prompt=prompt,
                         api_key=api_key,
@@ -6329,16 +6766,17 @@ MATERI BELAJAR:
                     )
 
                 if not sukses:
-                    st.error(hasil, title="Gagal membuat kuis", icon=":material/error:")
+                    st.error(hasil, title=_tr("Gagal membuat kuis", "Failed to generate quiz"), icon=":material/error:")
                 else:
                     daftar_soal, pesan_error_json = bersihkan_dan_parse_json_kuis(hasil)
                     if daftar_soal is None:
                         st.session_state["kuis_raw_fallback"] = hasil
-                        st.warning(pesan_error_json, title="Format kuis perlu diulang", icon=":material/warning:")
+                        st.warning(pesan_error_json, title=_tr("Format kuis perlu diulang", "Quiz format needs retry"), icon=":material/warning:")
                     else:
                         pengaturan_baru = {
                             "jumlah": len(daftar_soal),
                             "kesulitan": level_aktif,
+                            "bahasa": lang,
                             "materi_hash": materi_hash,
                         }
                         st.session_state["kuis_id"] += 1
@@ -6356,12 +6794,19 @@ MATERI BELAJAR:
                         st.session_state["kuis_cache"] = kuis_cache
                         simpan_sesi_aktif_ke_histori()
                         st.toast(
-                            f"Kuis siap dikerjakan ({len(daftar_soal)} soal · {level_aktif}).",
+                            _tr(
+                                f"Kuis siap dikerjakan ({len(daftar_soal)} soal · {level_tampil}).",
+                                f"Quiz ready ({len(daftar_soal)} questions · {level_tampil}).",
+                            ),
                             icon=":material/check_circle:",
                         )
 
     if st.session_state.get("kuis_raw_fallback"):
-        with st.expander("Lihat respons mentah AI (untuk pengecekan)", icon=":material/code:", expanded=False):
+        with st.expander(
+            _tr("Lihat respons mentah AI (untuk pengecekan)", "Inspect raw AI output"),
+            icon=":material/code:",
+            expanded=False,
+        ):
             st.code(st.session_state["kuis_raw_fallback"][:2000], language="text")
 
     daftar_kuis = st.session_state.get("kuis_data")
@@ -6370,25 +6815,29 @@ MATERI BELAJAR:
 
     info_kuis = st.session_state.get("kuis_pengaturan", {})
     kuis_id = st.session_state.get("kuis_id", 0)
+    k_lang = info_kuis.get("bahasa") or lang
     kunci_k_aktif = (
         f"{info_kuis.get('materi_hash') or _hash_teks(materi)}:"
-        f"{info_kuis.get('jumlah') or len(daftar_kuis)}:{info_kuis.get('kesulitan') or level_aktif}"
+        f"{info_kuis.get('jumlah') or len(daftar_kuis)}:{info_kuis.get('kesulitan') or level_aktif}:{k_lang}"
     )
+    level_badge = info_kuis.get("kesulitan", "-")
+    level_badge_tampil = level_opsi_en.get(level_badge, level_badge) if lang == "en" else level_badge
+
     with st.container(
         horizontal=True,
         horizontal_alignment="distribute",
         vertical_alignment="center",
     ):
         with st.container(horizontal=True, vertical_alignment="center"):
-            st.badge(f"Kuis #{kuis_id}", icon=":material/assignment:", color="primary")
-            st.badge(f"{len(daftar_kuis)} soal", color="blue")
-            st.badge(info_kuis.get("kesulitan", "-"), color="orange")
+            st.badge(_tr(f"Kuis #{kuis_id}", f"Quiz #{kuis_id}"), icon=":material/assignment:", color="primary")
+            st.badge(f"{len(daftar_kuis)} " + _tr("soal", "questions"), color="blue")
+            st.badge(level_badge_tampil, color="orange")
         if st.button(
-            "Buat soal baru",
+            _tr("Buat soal baru", "New questions"),
             icon=":material/refresh:",
             type="tertiary",
             key="btn_buat_soal_baru",
-            help="Buat variasi soal kuis baru dari AI",
+            help=_tr("Buat variasi soal kuis baru dari AI", "Generate a fresh set of quiz questions"),
         ):
             st.session_state["_paksa_ulang_kuis"] = True
             st.rerun()
@@ -6399,14 +6848,14 @@ MATERI BELAJAR:
 
         for idx, soal in enumerate(daftar_kuis):
             with st.container(border=True):
-                st.markdown(f"**Soal {idx + 1}. {soal['pertanyaan']}**")
+                st.markdown(f"**{_tr('Soal', 'Question')} {idx + 1}. {soal['pertanyaan']}**")
                 jawaban_tersimpan = st.session_state["kuis_jawaban_user"].get(idx)
                 indeks_awal = (
                     opsi_huruf.index(jawaban_tersimpan) if jawaban_tersimpan in opsi_huruf else None
                 )
 
                 pilihan_user = st.radio(
-                    label=f"Pilih jawaban soal {idx + 1}",
+                    label=_tr(f"Pilih jawaban soal {idx + 1}", f"Choose answer for question {idx + 1}"),
                     options=opsi_huruf,
                     index=indeks_awal,
                     format_func=lambda huruf, p=soal["pilihan"]: f"{huruf}. {p[huruf]}",
@@ -6416,7 +6865,7 @@ MATERI BELAJAR:
                 jawaban_terkumpul[idx] = pilihan_user
 
         submit_kuis = st.form_submit_button(
-            "Periksa jawaban & hitung skor",
+            _tr("Periksa jawaban & hitung skor", "Check answers & score"),
             icon=":material/check_circle:",
             type="primary",
             width="content",
@@ -6426,9 +6875,13 @@ MATERI BELAJAR:
         st.session_state["kuis_jawaban_user"] = jawaban_terkumpul
         st.session_state["kuis_sudah_dinilai"] = True
         kuis_cache = st.session_state.get("kuis_cache", {})
-        if isinstance(kuis_cache.get(kunci_k_aktif), dict):
-            kuis_cache[kunci_k_aktif]["jawaban_user"] = deepcopy(jawaban_terkumpul)
-            kuis_cache[kunci_k_aktif]["sudah_dinilai"] = True
+        target_entri = kuis_cache.get(kunci_k_aktif) or kuis_cache.get(
+            f"{info_kuis.get('materi_hash') or _hash_teks(materi)}:"
+            f"{info_kuis.get('jumlah') or len(daftar_kuis)}:{info_kuis.get('kesulitan') or level_aktif}"
+        )
+        if isinstance(target_entri, dict):
+            target_entri["jawaban_user"] = deepcopy(jawaban_terkumpul)
+            target_entri["sudah_dinilai"] = True
             st.session_state["kuis_cache"] = kuis_cache
         simpan_sesi_aktif_ke_histori()
 
@@ -6448,9 +6901,9 @@ MATERI BELAJAR:
                 horizontal_alignment="distribute",
                 vertical_alignment="center",
             ):
-                st.subheader("Hasil evaluasi kuis", icon=":material/analytics:")
+                st.subheader(_tr("Hasil evaluasi kuis", "Quiz results"), icon=":material/analytics:")
                 if st.button(
-                    "Kerjakan ulang kuis ini",
+                    _tr("Kerjakan ulang kuis ini", "Retake this quiz"),
                     icon=":material/refresh:",
                     key="btn_ulang_kuis",
                 ):
@@ -6458,39 +6911,49 @@ MATERI BELAJAR:
                     st.session_state["kuis_jawaban_user"] = {}
                     st.session_state["kuis_sudah_dinilai"] = False
                     kuis_cache = st.session_state.get("kuis_cache", {})
-                    if isinstance(kuis_cache.get(kunci_k_aktif), dict):
-                        kuis_cache[kunci_k_aktif]["jawaban_user"] = {}
-                        kuis_cache[kunci_k_aktif]["sudah_dinilai"] = False
+                    target_entri = kuis_cache.get(kunci_k_aktif) or kuis_cache.get(
+                        f"{info_kuis.get('materi_hash') or _hash_teks(materi)}:"
+                        f"{info_kuis.get('jumlah') or len(daftar_kuis)}:{info_kuis.get('kesulitan') or level_aktif}"
+                    )
+                    if isinstance(target_entri, dict):
+                        target_entri["jawaban_user"] = {}
+                        target_entri["sudah_dinilai"] = False
                         st.session_state["kuis_cache"] = kuis_cache
                     simpan_sesi_aktif_ke_histori()
                     st.rerun()
 
             m1, m2, m3 = st.columns(3, gap="small")
-            m1.metric("Skor akhir", f"{skor} / 100", border=True)
-            m2.metric("Jawaban benar", f"{jumlah_benar} dari {total_soal}", border=True)
-            m3.metric("Tingkat kesulitan", info_kuis.get("kesulitan", "-"), border=True)
+            m1.metric(_tr("Skor akhir", "Final score"), f"{skor} / 100", border=True)
+            m2.metric(_tr("Jawaban benar", "Correct answers"), f"{jumlah_benar} / {total_soal}", border=True)
+            m3.metric(_tr("Tingkat kesulitan", "Difficulty"), level_badge_tampil, border=True)
 
             st.progress(skor / 100)
             if skor >= 80:
                 st.success(
-                    "Pemahaman kamu terhadap materi sudah sangat baik.",
-                    title="Hasil sangat baik",
+                    _tr("Pemahaman kamu terhadap materi sudah sangat baik.", "Great grasp of the material!"),
+                    title=_tr("Hasil sangat baik", "Excellent"),
                     icon=":material/emoji_events:",
                 )
             elif skor >= 60:
                 st.info(
-                    "Tinjau lagi beberapa pembahasan di bawah agar makin siap menghadapi ujian.",
-                    title="Cukup baik",
+                    _tr(
+                        "Tinjau lagi beberapa pembahasan di bawah agar makin siap menghadapi ujian.",
+                        "Review a few explanations below to sharpen your readiness.",
+                    ),
+                    title=_tr("Cukup baik", "Good effort"),
                     icon=":material/thumb_up:",
                 )
             else:
                 st.warning(
-                    "Baca pembahasan tiap soal di bawah lalu coba ulang kuisnya.",
-                    title="Perlu latihan lagi",
+                    _tr(
+                        "Baca pembahasan tiap soal di bawah lalu coba ulang kuisnya.",
+                        "Read each explanation below and give the quiz another try.",
+                    ),
+                    title=_tr("Perlu latihan lagi", "Needs more practice"),
                     icon=":material/school:",
                 )
 
-        st.subheader("Pembahasan soal", icon=":material/menu_book:")
+        st.subheader(_tr("Pembahasan soal", "Answer explanations"), icon=":material/menu_book:")
         for idx, soal in enumerate(daftar_kuis):
             pilihan_kamu = jawaban_user.get(idx)
             kunci_benar = soal["jawaban_benar"]
@@ -6498,65 +6961,94 @@ MATERI BELAJAR:
 
             with st.container(border=True):
                 with st.container(horizontal=True, vertical_alignment="center"):
-                    st.markdown(f"**Soal {idx + 1}**")
+                    st.markdown(f"**{_tr('Soal', 'Question')} {idx + 1}**")
                     if benar:
-                        st.badge("Benar", icon=":material/check_circle:", color="green")
+                        st.badge(_tr("Benar", "Correct"), icon=":material/check_circle:", color="green")
                     elif pilihan_kamu is None:
-                        st.badge("Belum dijawab", icon=":material/help:", color="orange")
+                        st.badge(_tr("Belum dijawab", "Unanswered"), icon=":material/help:", color="orange")
                     else:
-                        st.badge("Kurang tepat", icon=":material/cancel:", color="red")
+                        st.badge(_tr("Kurang tepat", "Incorrect"), icon=":material/cancel:", color="red")
 
                 st.markdown(soal["pertanyaan"])
                 teks_kamu = (
                     f"{pilihan_kamu}. {soal['pilihan'][pilihan_kamu]}"
                     if pilihan_kamu in soal["pilihan"]
-                    else "Belum memilih jawaban"
+                    else _tr("Belum memilih jawaban", "No answer selected")
                 )
                 teks_benar = f"{kunci_benar}. {soal['pilihan'][kunci_benar]}"
-                st.markdown(f"- **Jawaban kamu:** {teks_kamu}\n- **Jawaban benar:** {teks_benar}")
-                st.info(soal["pembahasan"], title="Pembahasan", icon=":material/lightbulb:")
+                st.markdown(
+                    f"- **{_tr('Jawaban kamu', 'Your answer')}:** {teks_kamu}\n"
+                    f"- **{_tr('Jawaban benar', 'Correct answer')}:** {teks_benar}"
+                )
+                st.info(soal["pembahasan"], title=_tr("Pembahasan", "Explanation"), icon=":material/lightbulb:")
 
 
 def render_tab_konsep(
     materi: str, api_key: str, provider_name: str, model_name: str
 ) -> None:
     """Merender Tab 3: Penjelas konsep sulit dengan pilihan gaya penjelasan dan riwayat sesi."""
+    lang = _bahasa_aktif()
+    gaya_konsep_en = {
+        "Analogi pemula": "Beginner analogy",
+        "Langkah demi langkah": "Step by step",
+        "Contoh nyata": "Real examples",
+    }
+    gaya_konsep_dari_en = {v: k for k, v in gaya_konsep_en.items()}
+
     with st.container(border=True):
-        st.subheader("Penjelas konsep sulit", icon=":material/lightbulb:")
+        st.subheader(_tr("Penjelas konsep sulit", "Concept explainer"), icon=":material/lightbulb:")
         st.caption(
-            "Tanyakan istilah atau topik yang membingungkan dengan gaya penjelasan yang paling cocok untukmu."
+            _tr(
+                "Tanyakan istilah atau topik yang membingungkan dengan gaya penjelasan yang paling cocok untukmu.",
+                "Ask about confusing terms or topics using the explanation style that clicks best for you.",
+            )
         )
 
         topik_user = st.text_input(
-            "Istilah atau topik yang ingin dipahami",
-            placeholder="Contoh: Apa itu overfitting? atau Jelaskan hukum Newton kedua",
+            _tr("Istilah atau topik yang ingin dipahami", "Term or topic to clarify"),
+            placeholder=_tr(
+                "Contoh: Apa itu overfitting? atau Jelaskan hukum Newton kedua",
+                "Example: What is overfitting? or Explain Newton's second law",
+            ),
+        )
+        opsi_konsep = (
+            [gaya_konsep_en[k] for k in gaya_konsep_en]
+            if lang == "en"
+            else list(gaya_konsep_en.keys())
         )
         gaya_penjelasan = st.segmented_control(
-            "Gaya penjelasan",
-            options=["Analogi pemula", "Langkah demi langkah", "Contoh nyata"],
-            default="Analogi pemula",
+            _tr("Gaya penjelasan", "Explanation style"),
+            options=opsi_konsep,
+            default=opsi_konsep[0],
             selection_mode="single",
             required=True,
-            key="gaya_konsep_ctrl",
+            key=f"gaya_konsep_ctrl_{lang}",
         )
 
         kolom_toggle, kolom_btn = st.columns([2.5, 1.15], vertical_alignment="center")
         with kolom_toggle:
             pakai_konteks = st.toggle(
-                "Gunakan sumber di panel kanan sebagai konteks utama",
+                _tr(
+                    "Gunakan sumber di panel kanan sebagai konteks utama",
+                    "Use the source in the right panel as primary context",
+                ),
                 value=True,
-                help="Jika aktif, AI memprioritaskan isi sumber yang dicentang di panel kanan.",
+                help=_tr(
+                    "Jika aktif, AI memprioritaskan isi sumber belajar aktif di panel kanan.",
+                    "When enabled, AI prioritizes your active study source in the right panel.",
+                ),
             )
         with kolom_btn:
             klik_jelaskan = st.button(
-                "Jelaskan konsep",
+                _tr("Jelaskan konsep", "Explain concept"),
                 icon=":material/psychology:",
                 type="primary",
                 width="stretch",
                 key="btn_jelaskan_konsep",
             )
 
-    gaya_aktif = gaya_penjelasan or "Analogi pemula"
+    gaya_tampil = gaya_penjelasan or opsi_konsep[0]
+    gaya_aktif = gaya_konsep_dari_en.get(gaya_tampil, gaya_tampil)
     req_ulang = st.session_state.pop("_ulang_konsep_req", None)
 
     if klik_jelaskan or isinstance(req_ulang, dict):
@@ -6573,19 +7065,25 @@ def render_tab_konsep(
 
         if not topik_bersih:
             st.warning(
-                "Tuliskan istilah atau topik yang ingin dijelaskan terlebih dahulu.",
-                title="Topik masih kosong",
+                _tr(
+                    "Tuliskan istilah atau topik yang ingin dijelaskan terlebih dahulu.",
+                    "Please enter a term or topic to explain first.",
+                ),
+                title=_tr("Topik masih kosong", "Topic is empty"),
                 icon=":material/warning:",
             )
         elif konteks_pakai and not materi:
             st.warning(
-                "Tambahkan & centang sumber di panel kanan, atau matikan toggle konteks untuk bertanya secara umum.",
-                title="Sumber konteks belum tersedia",
+                _tr(
+                    "Tambahkan sumber di panel kanan, atau matikan toggle konteks untuk bertanya secara umum.",
+                    "Add a source in the right panel, or turn off the context toggle to ask generally.",
+                ),
+                title=_tr("Sumber konteks belum tersedia", "No context source"),
                 icon=":material/warning:",
             )
         else:
             kunci_konsep = (
-                f"{topik_bersih.lower()}|{gaya_pakai}|{int(konteks_pakai)}|"
+                f"{topik_bersih.lower()}|{gaya_pakai}|{int(konteks_pakai)}|{lang}|"
                 f"{_hash_teks(materi) if konteks_pakai else 'umum'}"
             )
             riwayat_ada = st.session_state.get("riwayat_konsep", [])
@@ -6602,35 +7100,73 @@ def render_tab_konsep(
                 st.session_state["riwayat_konsep"] = riwayat_ada
                 simpan_sesi_aktif_ke_histori()
                 st.toast(
-                    "Penjelasan dimuat dari riwayat tersimpan (tanpa generate ulang)!",
+                    _tr(
+                        "Penjelasan dimuat dari riwayat tersimpan (tanpa generate ulang)!",
+                        "Explanation loaded from saved history!",
+                    ),
                     icon=":material/bolt:",
                 )
             elif not api_key:
                 st.warning(
-                    "Klik tombol **Penyedia & Model** di bagian bawah sidebar kiri untuk memasukkan API key.",
-                    title="API key belum diisi",
+                    _tr(
+                        "Klik tombol **Pengaturan** di bagian bawah sidebar kiri untuk memasukkan API key.",
+                        "Click **Settings** at the bottom of the left sidebar to enter your API key.",
+                    ),
+                    title=_tr("API key belum diisi", "API key missing"),
                     icon=":material/key:",
                 )
             else:
                 instruksi_gaya = {
-                    "Analogi pemula": "Gunakan perumpamaan sehari-hari yang sederhana dan mudah dibayangkan pemula, lalu kaitkan kembali ke definisi konsepnya.",
-                    "Langkah demi langkah": "Jelaskan secara runtut langkah 1, 2, 3 dari dasar hingga paham alurnya.",
-                    "Contoh nyata": "Berikan 2 contoh konkret di dunia nyata/studi kasus agar konsep langsung terbayang penerapannya.",
+                    "Analogi pemula": _tr(
+                        "Gunakan perumpamaan sehari-hari yang sederhana dan mudah dibayangkan pemula, lalu kaitkan kembali ke definisi konsepnya.",
+                        "Use a simple everyday analogy a beginner can picture, then connect it back to the core definition.",
+                    ),
+                    "Langkah demi langkah": _tr(
+                        "Jelaskan secara runtut langkah 1, 2, 3 dari dasar hingga paham alurnya.",
+                        "Walk through step 1, 2, 3 from the basics until the full flow clicks.",
+                    ),
+                    "Contoh nyata": _tr(
+                        "Berikan 2 contoh konkret di dunia nyata/studi kasus agar konsep langsung terbayang penerapannya.",
+                        "Give 2 concrete real-world examples or case studies showing how it works in practice.",
+                    ),
                 }
 
-                if konteks_pakai:
-                    blok_konteks = (
-                        "Gunakan SUMBER MATERI BELAJAR di bawah ini sebagai sumber utama penjelasan. "
-                        "Jika ada detail yang tidak tercantum di materi, katakan dengan jujur bagian mana "
-                        "yang berasal dari materi dan mana yang merupakan pengetahuan dasar tambahan.\n\n"
-                        f"SUMBER MATERI BELAJAR:\n\"\"\"\n{materi}\n\"\"\""
-                    )
-                else:
-                    blok_konteks = (
-                        "Jelaskan menggunakan pengetahuan umum akademik yang akurat, ringkas, dan ramah pemula."
-                    )
+                if lang == "en":
+                    if konteks_pakai:
+                        blok_konteks = (
+                            "Use the STUDY SOURCE below as your primary reference. "
+                            "If something goes beyond the source, honestly distinguish what comes from the source vs. general background knowledge.\n\n"
+                            f"STUDY SOURCE:\n\"\"\"\n{materi}\n\"\"\""
+                        )
+                    else:
+                        blok_konteks = "Explain using clear, accurate, beginner-friendly general academic knowledge."
 
-                prompt = f"""Pertanyaan / Topik dari pelajar: "{topik_bersih}"
+                    gaya_en_lbl = gaya_konsep_en.get(gaya_pakai, gaya_pakai)
+                    prompt = f"""Student question / topic: "{topik_bersih}"
+Requested explanation style: {gaya_en_lbl} ({instruksi_gaya.get(gaya_pakai, instruksi_gaya['Analogi pemula'])})
+Language: Clear, structured English.
+
+{blok_konteks}
+
+Use this neat format:
+1. **Quick Gist (1-2 sentences)**
+2. **Explanation ({gaya_en_lbl})**
+3. **Memory Hook (1 key takeaway to remember easily)**
+"""
+                else:
+                    if konteks_pakai:
+                        blok_konteks = (
+                            "Gunakan SUMBER MATERI BELAJAR di bawah ini sebagai sumber utama penjelasan. "
+                            "Jika ada detail yang tidak tercantum di materi, katakan dengan jujur bagian mana "
+                            "yang berasal dari materi dan mana yang merupakan pengetahuan dasar tambahan.\n\n"
+                            f"SUMBER MATERI BELAJAR:\n\"\"\"\n{materi}\n\"\"\""
+                        )
+                    else:
+                        blok_konteks = (
+                            "Jelaskan menggunakan pengetahuan umum akademik yang akurat, ringkas, dan ramah pemula."
+                        )
+
+                    prompt = f"""Pertanyaan / Topik dari pelajar: "{topik_bersih}"
 Gaya penjelasan diminta: {gaya_pakai} ({instruksi_gaya.get(gaya_pakai, instruksi_gaya["Analogi pemula"])})
 Bahasa: Bahasa Indonesia yang jelas dan terstruktur.
 
@@ -6641,7 +7177,7 @@ Format jawaban yang rapi:
 2. **Penjelasan ({gaya_pakai})**
 3. **Ringkasan Pengingat (1 poin kunci agar mudah dihafal)**
 """
-                with st.spinner("Menyiapkan penjelasan konsep…"):
+                with st.spinner(_tr("Menyiapkan penjelasan konsep…", "Preparing explanation…")):
                     sukses, hasil = panggil_ai(
                         prompt=prompt,
                         api_key=api_key,
@@ -6668,9 +7204,9 @@ Format jawaban yang rapi:
                     )
                     st.session_state["riwayat_konsep"] = riwayat_baru
                     simpan_sesi_aktif_ke_histori()
-                    st.toast("Penjelasan konsep selesai dibuat!", icon=":material/check_circle:")
+                    st.toast(_tr("Penjelasan konsep selesai dibuat!", "Explanation ready!"), icon=":material/check_circle:")
                 else:
-                    st.error(hasil, title="Gagal menjelaskan konsep", icon=":material/error:")
+                    st.error(hasil, title=_tr("Gagal menjelaskan konsep", "Failed to explain concept"), icon=":material/error:")
 
     riwayat = st.session_state.get("riwayat_konsep", [])
     if riwayat:
@@ -6681,21 +7217,24 @@ Format jawaban yang rapi:
             horizontal_alignment="distribute",
             vertical_alignment="center",
         ):
-            st.subheader(f"Riwayat tanya-jawab sesi ini ({len(riwayat)})", icon=":material/forum:")
+            st.subheader(
+                _tr(f"Riwayat tanya-jawab sesi ini ({len(riwayat)})", f"Session Q&A history ({len(riwayat)})"),
+                icon=":material/forum:",
+            )
             if konfirmasi_hapus_konsep:
                 with st.container(horizontal=True, vertical_alignment="center"):
-                    st.caption("Hapus semua tanya-jawab?")
-                    if st.button("Ya, hapus", type="primary", key="btn_ya_hapus_riwayat"):
+                    st.caption(_tr("Hapus semua tanya-jawab?", "Delete all Q&A history?"))
+                    if st.button(_tr("Ya, hapus", "Yes, delete"), type="primary", key="btn_ya_hapus_riwayat"):
                         st.session_state["konfirmasi_hapus_konsep"] = False
                         st.session_state["riwayat_konsep"] = []
                         simpan_sesi_aktif_ke_histori()
                         st.rerun()
-                    if st.button("Batal", type="tertiary", key="btn_batal_hapus_riwayat"):
+                    if st.button(_tr("Batal", "Cancel"), type="tertiary", key="btn_batal_hapus_riwayat"):
                         st.session_state["konfirmasi_hapus_konsep"] = False
                         st.rerun()
             else:
                 if st.button(
-                    "Hapus riwayat",
+                    _tr("Hapus riwayat", "Clear history"),
                     icon=":material/delete:",
                     type="tertiary",
                     key="btn_hapus_riwayat",
@@ -6704,8 +7243,13 @@ Format jawaban yang rapi:
                     st.rerun()
 
         for indeks, item in enumerate(riwayat):
-            label_konteks = "Konteks sumber" if item["pakai_konteks"] else "Pengetahuan umum"
-            judul_kartu = f"{item['topik']} · {item['gaya']} · {item['waktu']}"
+            label_konteks = (
+                _tr("Konteks sumber", "Source context")
+                if item["pakai_konteks"]
+                else _tr("Pengetahuan umum", "General knowledge")
+            )
+            gaya_item_lbl = gaya_konsep_en.get(item["gaya"], item["gaya"]) if lang == "en" else item["gaya"]
+            judul_kartu = f"{item['topik']} · {gaya_item_lbl} · {item['waktu']}"
             with st.expander(
                 judul_kartu,
                 expanded=(indeks == 0),
@@ -6717,10 +7261,10 @@ Format jawaban yang rapi:
                     vertical_alignment="center",
                 ):
                     with st.container(horizontal=True, vertical_alignment="center"):
-                        st.badge(item["gaya"], color="primary")
+                        st.badge(gaya_item_lbl, color="primary")
                         st.badge(label_konteks, color="green" if item["pakai_konteks"] else "gray")
                     if st.button(
-                        "Jelaskan ulang",
+                        _tr("Jelaskan ulang", "Explain again"),
                         icon=":material/refresh:",
                         type="tertiary",
                         key=f"btn_ulang_konsep_{indeks}",
@@ -6764,11 +7308,15 @@ def main() -> None:
                     vertical_alignment="center",
                 ):
                     st.markdown(
-                        "**Mulai dari materi belajarmu.** Unggah PDF, tempel tautan web/YouTube, "
-                        "atau masukkan catatan teks."
+                        _tr(
+                            "**Mulai dari materi belajarmu.** Unggah PDF, tempel tautan web/YouTube, "
+                            "atau masukkan catatan teks.",
+                            "**Start with your study material.** Upload a PDF, paste a web/YouTube link, "
+                            "or add text notes.",
+                        )
                     )
                     if st.button(
-                        "Tambahkan sumber",
+                        _tr("Tambahkan sumber", "Add source"),
                         icon=":material/add:",
                         type="primary",
                         key="btn_tambah_sumber_utama",
@@ -6776,17 +7324,21 @@ def main() -> None:
                         tampilkan_dialog_sumber()
         elif terpotong:
             st.warning(
-                f"Sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
-                f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
-                title="Pemotongan teks aman aktif",
+                _tr(
+                    f"Sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
+                    f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
+                    f"Active source is quite long ({_format_angka_id(panjang_asli)} characters). "
+                    f"To stay within free token limits, the app safely trims it to {_format_angka_id(len(materi_aktif))} characters.",
+                ),
+                title=_tr("Pemotongan teks aman aktif", "Safe text trimming active"),
                 icon=":material/content_cut:",
             )
 
         tab1, tab2, tab3 = st.tabs(
             [
-                ":material/description: Ringkasan catatan",
-                ":material/quiz: Kuis latihan",
-                ":material/lightbulb: Penjelas konsep",
+                f":material/description: {_tr('Ringkasan catatan', 'Study summary')}",
+                f":material/quiz: {_tr('Kuis latihan', 'Practice quiz')}",
+                f":material/lightbulb: {_tr('Penjelas konsep', 'Concept explainer')}",
             ]
         )
 
