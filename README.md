@@ -8,9 +8,9 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 
 ## ✨ Fitur Utama (Versi 1)
 
-1. **Panel Sumber Kanan (Simpan Banyak Sumber · 1 Sumber Aktif per Analisis)**
-   - Mendukung penyimpanan hingga 10 sumber per sesi lewat modal **Tambahkan sumber**: file **PDF berbasis teks** (`pypdf`), file **TXT/MD**, **tautan situs web publik**, **video YouTube** (`youtube-transcript-api`), **file audio/video singkat** (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.webm`, maks. 12 MB via AI multimodal gratis), maupun **teks yang disalin**.
-   - Dilengkapi seleksi **maksimal 1 sumber aktif** dalam satu waktu (otomatis berganti saat mencentang sumber lain) agar fokus dan batas token gratis tetap optimal, deteksi PDF hasil scan/terkunci, proteksi URL privat, serta pemotongan teks aman hingga batas token gratis.
+1. **Panel Sumber Kanan (Kapasitas 1 Sumber per Sesi: File, Web, Audio & Video, Teks)**
+   - Mendukung **1 sumber per sesi** lewat modal **Tambahkan sumber**: file **PDF berbasis teks** (`pypdf`), file **TXT/MD**, **tautan situs web publik**, **video YouTube** (`youtube-transcript-api`), **file audio/video singkat** (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.webm`, maks. 12 MB via AI multimodal gratis), maupun **teks yang disalin**.
+   - Dilengkapi seleksi centang aktif/nonaktif sumber agar fokus dan batas token gratis tetap optimal, deteksi PDF hasil scan/terkunci, proteksi URL privat, serta pemotongan teks aman hingga batas token gratis.
 2. **📝 Ringkasan Catatan, Audio & Video Generator**
    - 3 pilihan gaya: **Ringkas**, **Mendalam**, dan **Siap Ujian**.
    - Format keluaran tetap: **Intisari Utama**, **Poin-Poin Penting**, dan **Istilah Kunci** (berbasis materi unggahan / anti-halusinasi).

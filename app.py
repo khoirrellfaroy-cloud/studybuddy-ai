@@ -129,7 +129,7 @@ MAX_MATERIAL_CHARS = 15000
 # Batas minimal karakter agar PDF dianggap memiliki lapisan teks (bukan hasil scan)
 MIN_PDF_TEXT_CHARS = 30
 # Batas maksimal jumlah sumber dalam satu sesi belajar
-MAX_SUMBER = 10
+MAX_SUMBER = 1
 # Batas minimal karakter agar halaman web dianggap berhasil diambil teksnya
 MIN_WEB_TEXT_CHARS = 80
 # Batas maksimal ukuran file audio/video unggahan (MB)
@@ -439,7 +439,7 @@ def _bangun_snapshot_sesi_aktif() -> dict:
 def _terapkan_snapshot_ke_state(target: dict) -> None:
     """Memulihkan snapshot sesi ke st.session_state lengkap beserta file audio/video tersimpan."""
     st.session_state["sesi_aktif_id"] = target.get("id") or "sesi_1"
-    sumber_pulih = deepcopy(target.get("daftar_sumber", []))
+    sumber_pulih = deepcopy(target.get("daftar_sumber", []))[:MAX_SUMBER]
     _pastikan_maksimal_satu_sumber_aktif(sumber_pulih)
     st.session_state["daftar_sumber"] = sumber_pulih
     st.session_state["chk_sumber_versi"] = st.session_state.get("chk_sumber_versi", 0) + 1
@@ -5174,7 +5174,7 @@ def tampilkan_dialog_pengaturan() -> None:
 
     with st.expander("Ruang lingkup versi 1", icon=":material/info:"):
         st.markdown(
-            "- **Fokus inti:** Ringkasan terstruktur, audio TTS, video motion grafis 30 FPS, kuis interaktif, dan penjelas konsep dari banyak sumber (PDF, web, YouTube, audio/video).\n"
+            "- **Fokus inti:** Ringkasan terstruktur, audio TTS, video Hi-Bit Pixel 30 FPS, kuis interaktif, dan penjelas konsep dari 1 sumber per sesi (PDF, web, YouTube, audio/video, atau teks).\n"
             "- **Anti-halusinasi:** Jawaban bertumpu pada sumber yang kamu tambahkan.\n"
             "- **Batasan V1:** Tanpa login akun, tanpa database permanen, dan tanpa OCR PDF hasil scan."
         )
@@ -5246,18 +5246,18 @@ def tampilkan_dialog_pengaturan() -> None:
 
 @st.dialog("Tambahkan sumber belajar", width="large", icon=":material/library_add:")
 def tampilkan_dialog_sumber() -> None:
-    """Modal multi-sumber (seperti NotebookLM) untuk menambahkan PDF/TXT/MD, tautan web, atau teks disalin."""
+    """Modal input sumber untuk menambahkan 1 materi referensi (PDF/TXT/MD, tautan web/YouTube, audio/video, atau teks)."""
     daftar_sumber = st.session_state.get("daftar_sumber", [])
     sisa_slot = MAX_SUMBER - len(daftar_sumber)
 
     st.caption(
-        "Tambahkan satu atau beberapa materi referensi (file PDF/teks, tautan artikel web, atau catatan langsung)."
+        "Tambahkan 1 materi referensi per sesi (file PDF/teks, tautan artikel web/YouTube, audio/video, atau catatan langsung)."
     )
 
     if sisa_slot <= 0:
         st.warning(
-            f"Kapasitas maksimal {MAX_SUMBER} sumber per sesi sudah penuh. "
-            "Hapus salah satu sumber di panel kanan jika ingin menambah sumber baru.",
+            f"Kapasitas maksimal {MAX_SUMBER} sumber per sesi sudah terisi. "
+            "Hapus sumber di panel kanan terlebih dahulu jika ingin mengganti dengan sumber baru.",
             title="Batas sumber tercapai",
             icon=":material/warning:",
         )
@@ -5280,12 +5280,12 @@ def tampilkan_dialog_sumber() -> None:
     )
     mode_aktif = mode_sumber or ":material/upload_file: Upload file"
 
-    # Mode 1: Upload satu atau banyak file (PDF berbasis teks, TXT, MD)
+    # Mode 1: Upload 1 file (PDF berbasis teks, TXT, MD)
     if "Upload file" in mode_aktif:
         file_terpilih = st.file_uploader(
-            "Tarik lalu lepas file atau klik untuk memilih (bisa lebih dari 1 file)",
+            "Tarik lalu lepas 1 file atau klik untuk memilih",
             type=["pdf", "txt", "md"],
-            accept_multiple_files=True,
+            accept_multiple_files=False,
             key=f"dialog_uploader_{st.session_state.get('dialog_uploader_versi', 0)}",
             help="Jenis file yang didukung: PDF berbasis teks, TXT, dan Markdown (.md).",
         )
@@ -5296,13 +5296,13 @@ def tampilkan_dialog_sumber() -> None:
             width="stretch",
             key="btn_proses_upload_sumber",
         ):
-            if not file_terpilih:
-                st.warning("Pilih minimal satu file PDF, TXT, atau MD terlebih dahulu.")
+            if file_terpilih is None:
+                st.warning("Pilih satu file PDF, TXT, atau MD terlebih dahulu.")
             else:
                 berhasil_tambah = 0
-                for berkas in file_terpilih:
+                for berkas in [file_terpilih]:
                     if len(st.session_state.get("daftar_sumber", [])) >= MAX_SUMBER:
-                        st.warning(f"Batas maksimal {MAX_SUMBER} sumber tercapai; sisa file dilewati.")
+                        st.warning(f"Batas maksimal {MAX_SUMBER} sumber tercapai.")
                         break
 
                     ekstensi = Path(berkas.name).suffix.lower()
@@ -5346,15 +5346,14 @@ def tampilkan_dialog_sumber() -> None:
                 if berhasil_tambah > 0:
                     st.session_state["dialog_uploader_versi"] += 1
                     simpan_sesi_aktif_ke_histori()
-                    st.toast(f"{berhasil_tambah} file berhasil ditambahkan ke sumber.", icon=":material/check_circle:")
+                    st.toast("File berhasil ditambahkan ke sumber.", icon=":material/check_circle:")
                     st.rerun()
 
-    # Mode 2: Ambil teks dari satu atau beberapa tautan situs web
+    # Mode 2: Ambil teks dari 1 tautan situs web
     elif "Situs web" in mode_aktif:
-        daftar_url_teks = st.text_area(
-            "Masukkan tautan situs web (boleh lebih dari 1, pisahkan dengan baris baru)",
-            height=120,
-            placeholder="https://id.wikipedia.org/wiki/Fotosintesis\nhttps://…",
+        url_tunggal = st.text_input(
+            "Masukkan tautan situs web",
+            placeholder="https://id.wikipedia.org/wiki/Fotosintesis",
             key="input_url_sumber",
         )
         if st.button(
@@ -5364,7 +5363,7 @@ def tampilkan_dialog_sumber() -> None:
             width="stretch",
             key="btn_proses_web_sumber",
         ):
-            daftar_url = [u.strip() for u in daftar_url_teks.splitlines() if u.strip()]
+            daftar_url = [url_tunggal.strip()] if url_tunggal.strip() else []
             if not daftar_url:
                 st.warning("Masukkan minimal satu alamat URL halaman web.")
             else:
@@ -5939,7 +5938,7 @@ def render_tab_ringkasan(
 
     with st.container(border=True):
         st.subheader("Ringkasan catatan terstruktur", icon=":material/description:")
-        st.caption("Gabungkan banyak sumber menjadi satu catatan belajar rapi dengan struktur tetap siap unduh.")
+        st.caption("Ubah sumber belajar menjadi satu catatan belajar rapi dengan struktur tetap siap unduh.")
 
         kolom_gaya, kolom_tombol = st.columns([3, 1.25], vertical_alignment="bottom")
         with kolom_gaya:
