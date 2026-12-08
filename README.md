@@ -8,9 +8,9 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
 
 ## ✨ Fitur Utama (Versi 1)
 
-1. **Panel Sumber Kanan (Multi-Sumber: File, Web, Audio & Video, Teks)**
-   - Mendukung penambahan **lebih dari 1 sumber** (hingga 10 sumber per sesi) lewat modal **Tambahkan sumber**: file **PDF berbasis teks** (`pypdf`), file **TXT/MD**, **tautan situs web publik**, **video YouTube** (`youtube-transcript-api`), **file audio/video singkat** (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.webm`, maks. 12 MB via AI multimodal gratis), maupun **teks yang disalin**.
-   - Dilengkapi centang aktif/nonaktif per sumber, deteksi PDF hasil scan/terkunci, proteksi URL privat, serta pemotongan teks aman hingga batas token gratis.
+1. **Panel Sumber Kanan (Simpan Banyak Sumber · 1 Sumber Aktif per Analisis)**
+   - Mendukung penyimpanan hingga 10 sumber per sesi lewat modal **Tambahkan sumber**: file **PDF berbasis teks** (`pypdf`), file **TXT/MD**, **tautan situs web publik**, **video YouTube** (`youtube-transcript-api`), **file audio/video singkat** (`.mp3`, `.wav`, `.m4a`, `.mp4`, `.webm`, maks. 12 MB via AI multimodal gratis), maupun **teks yang disalin**.
+   - Dilengkapi seleksi **maksimal 1 sumber aktif** dalam satu waktu (otomatis berganti saat mencentang sumber lain) agar fokus dan batas token gratis tetap optimal, deteksi PDF hasil scan/terkunci, proteksi URL privat, serta pemotongan teks aman hingga batas token gratis.
 2. **📝 Ringkasan Catatan, Audio & Video Generator**
    - 3 pilihan gaya: **Ringkas**, **Mendalam**, dan **Siap Ujian**.
    - Format keluaran tetap: **Intisari Utama**, **Poin-Poin Penting**, dan **Istilah Kunci** (berbasis materi unggahan / anti-halusinasi).
@@ -26,7 +26,7 @@ Proyek ini dibuat untuk hackathon **"Build Your First AI App 2026"** di Devpost 
    - Mendukung **Tema Terang & Tema Gelap** lewat konfigurasi ganda `.streamlit/config.toml`, tombol **Mode terang / Mode gelap** 1 klik di header, serta logo adaptif (`assets/logo.png` & `assets/logo_dark.png`).
    - Panel kiri dapat dibuka/tutup dengan rapi tanpa menutupi area utama, menampilkan tombol **Percakapan baru** serta daftar riwayat sesi belajar.
    - Seluruh sumber, ringkasan, audio `.mp3`, video `.mp4`, storyboard, kuis + jawaban/skor, serta tanya-jawab konsep tersimpan otomatis di *workspace cache* terisolasi per browser dan dipulihkan seketika saat berpindah histori maupun saat halaman dimuat ulang (F5), sehingga tidak perlu *generate* atau *render* ulang.
-   - Pengaturan tema, penyedia AI, model, dan API key berada di tombol **Penyedia & Model** pada bagian bawah sidebar.
+   - Pengaturan tema, penyedia AI, model, serta **API key lepas-pasang** (ganti, lepas sementara, atau kembalikan ke kunci bawaan) berada di tombol **Penyedia & Model** pada bagian bawah sidebar.
 
 ### Batasan Lingkup
 Untuk menjaga stabilitas demo dan 100% gratis, aplikasi sengaja **tidak** menyertakan:

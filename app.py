@@ -196,22 +196,30 @@ def tentukan_provider_awal() -> str:
 
 
 def ambil_konfigurasi_ai_aktif() -> tuple[str, str, str]:
-    """Mengembalikan (api_key_aktif, provider_aktif, model_aktif) yang sedang dipilih."""
+    """Mengembalikan (api_key_aktif, provider_aktif, model_aktif) yang sedang dipilih (mendukung lepas-pasang API key)."""
     provider_aktif = st.session_state.get("provider_aktif") or tentukan_provider_awal()
     if provider_aktif not in KONFIGURASI_PROVIDER:
         provider_aktif = DAFTAR_PROVIDER[0]
 
     cfg = KONFIGURASI_PROVIDER[provider_aktif]
+    secret_key = cfg["secret_key"]
     model_aktif = st.session_state.get("model_aktif") or cfg["default_model"]
     if model_aktif not in cfg["models"]:
         model_aktif = cfg["default_model"]
 
-    api_key_otomatis, _ = ambil_api_key_otomatis(provider_aktif)
-    if api_key_otomatis:
-        return api_key_otomatis, provider_aktif, model_aktif
+    # 1. Prioritaskan API key kustom yang dipasang pengguna di Pengaturan
+    kunci_lokal = st.session_state.get("api_keys_lokal", {}).get(secret_key, "").strip()
+    if kunci_lokal:
+        return kunci_lokal, provider_aktif, model_aktif
 
-    kunci_lokal = st.session_state.get("api_keys_lokal", {}).get(cfg["secret_key"], "").strip()
-    return kunci_lokal, provider_aktif, model_aktif
+    # 2. Pakai API key bawaan (Secrets / Env) kecuali sedang dilepas secara manual oleh pengguna
+    bawaan_dilepas = bool(st.session_state.get("api_key_bawaan_dilepas", {}).get(secret_key, False))
+    if not bawaan_dilepas:
+        api_key_otomatis, _ = ambil_api_key_otomatis(provider_aktif)
+        if api_key_otomatis:
+            return api_key_otomatis, provider_aktif, model_aktif
+
+    return "", provider_aktif, model_aktif
 
 
 # ==============================================================================
@@ -430,14 +438,11 @@ def _bangun_snapshot_sesi_aktif() -> dict:
 
 def _terapkan_snapshot_ke_state(target: dict) -> None:
     """Memulihkan snapshot sesi ke st.session_state lengkap beserta file audio/video tersimpan."""
-    for s in st.session_state.get("daftar_sumber", []):
-        st.session_state.pop(f"chk_sumber_{s.get('id')}", None)
-
     st.session_state["sesi_aktif_id"] = target.get("id") or "sesi_1"
     sumber_pulih = deepcopy(target.get("daftar_sumber", []))
+    _pastikan_maksimal_satu_sumber_aktif(sumber_pulih)
     st.session_state["daftar_sumber"] = sumber_pulih
-    for s in sumber_pulih:
-        st.session_state[f"chk_sumber_{s['id']}"] = bool(s.get("aktif", True))
+    st.session_state["chk_sumber_versi"] = st.session_state.get("chk_sumber_versi", 0) + 1
 
     st.session_state["dialog_uploader_versi"] = st.session_state.get("dialog_uploader_versi", 0) + 1
     st.session_state["ringkasan_hasil"] = target.get("ringkasan_hasil")
@@ -674,13 +679,16 @@ def inisialisasi_session_state() -> None:
         "provider_aktif": provider_awal,
         "model_aktif": model_awal,
         "api_keys_lokal": {},
+        "api_key_bawaan_dilepas": {},
+        "dialog_key_versi": 0,
         # Multi-sesi histori belajar agar pengguna bisa membuka hasil lama tanpa request ulang
         "daftar_sesi": [],
         "sesi_aktif_id": "sesi_1",
         "sesi_counter": 1,
-        # Daftar sumber aktif pada panel kanan (bisa > 1: PDF, TXT/MD, web, teks disalin)
+        # Daftar sumber pada panel kanan (simpan hingga 10, maksimal 1 sumber aktif sekaligus)
         "daftar_sumber": [],
         "sumber_counter": 0,
+        "chk_sumber_versi": 0,
         "dialog_uploader_versi": 0,
         # Tab 1: Ringkasan catatan, audio, & video (+ cache anti-render ulang)
         "ringkasan_hasil": None,
@@ -726,8 +734,25 @@ def inisialisasi_session_state() -> None:
         st.session_state["_workspace_sudah_dimuat"] = True
 
 
+def _pastikan_maksimal_satu_sumber_aktif(
+    daftar: list[dict], prioritas_id: str | None = None
+) -> None:
+    """Memastikan maksimal hanya 1 sumber yang berstatus aktif di dalam daftar sumber."""
+    sudah_ada_aktif = False
+    for s in daftar:
+        sid = s.get("id")
+        if prioritas_id is not None:
+            aktif = sid == prioritas_id
+        else:
+            ingin_aktif = bool(s.get("aktif", False))
+            aktif = ingin_aktif and not sudah_ada_aktif
+            if aktif:
+                sudah_ada_aktif = True
+        s["aktif"] = aktif
+
+
 def tambah_sumber_ke_sesi(judul: str, tipe: str, teks: str, meta: str) -> bool:
-    """Menambahkan satu sumber baru ke daftar sumber panel kanan jika belum mencapai batas."""
+    """Menambahkan sumber baru ke daftar panel kanan dan menjadikannya satu-satunya sumber aktif."""
     daftar = st.session_state.get("daftar_sumber", [])
     if len(daftar) >= MAX_SUMBER:
         return False
@@ -748,17 +773,21 @@ def tambah_sumber_ke_sesi(judul: str, tipe: str, teks: str, meta: str) -> bool:
             "meta": meta,
         }
     )
+    _pastikan_maksimal_satu_sumber_aktif(daftar, prioritas_id=sumber_id)
     st.session_state["daftar_sumber"] = daftar
-    st.session_state[f"chk_sumber_{sumber_id}"] = True
+    st.session_state["chk_sumber_versi"] = st.session_state.get("chk_sumber_versi", 0) + 1
     return True
 
 
 def hapus_sumber(sumber_id: str) -> None:
-    """Menghapus satu sumber dari daftar sumber panel kanan."""
-    st.session_state["daftar_sumber"] = [
-        s for s in st.session_state.get("daftar_sumber", []) if s.get("id") != sumber_id
-    ]
-    st.session_state.pop(f"chk_sumber_{sumber_id}", None)
+    """Menghapus satu sumber; jika sumber aktif terhapus, otomatis aktifkan sumber pertama yang tersisa."""
+    daftar_lama = st.session_state.get("daftar_sumber", [])
+    yang_dihapus_aktif = any(s.get("id") == sumber_id and bool(s.get("aktif", False)) for s in daftar_lama)
+    daftar_baru = [s for s in daftar_lama if s.get("id") != sumber_id]
+    if yang_dihapus_aktif and daftar_baru:
+        _pastikan_maksimal_satu_sumber_aktif(daftar_baru, prioritas_id=daftar_baru[0].get("id"))
+    st.session_state["daftar_sumber"] = daftar_baru
+    st.session_state["chk_sumber_versi"] = st.session_state.get("chk_sumber_versi", 0) + 1
 
 
 def _buat_judul_sesi(
@@ -797,9 +826,8 @@ def simpan_sesi_aktif_ke_histori() -> None:
 
 def _bersihkan_area_kerja_aktif() -> None:
     """Mengosongkan workspace aktif dan daftar sumber untuk memulai sesi belajar baru."""
-    for s in st.session_state.get("daftar_sumber", []):
-        st.session_state.pop(f"chk_sumber_{s.get('id')}", None)
     st.session_state["daftar_sumber"] = []
+    st.session_state["chk_sumber_versi"] = st.session_state.get("chk_sumber_versi", 0) + 1
     st.session_state["dialog_uploader_versi"] = st.session_state.get("dialog_uploader_versi", 0) + 1
     st.session_state["ringkasan_hasil"] = None
     st.session_state["ringkasan_gaya"] = None
@@ -906,10 +934,8 @@ def potong_teks_aman(teks: str, batas: int = MAX_MATERIAL_CHARS) -> tuple[str, b
 
 def gabungkan_materi_aktif() -> tuple[str, bool, int, int]:
     """
-    Menggabungkan seluruh sumber yang sedang dicentang aktif di panel kanan.
-    Jika total panjang melebihi MAX_MATERIAL_CHARS, jatah karakter dibagi rata ke setiap
-    sumber (sumber pendek tetap utuh agar sisanya bisa dipakai sumber lain) sebelum digabung,
-    sehingga semua sumber yang dicentang ikut terbaca oleh AI.
+    Mengambil maksimal 1 sumber yang sedang dicentang aktif di panel kanan,
+    lalu memotong aman bila melebihi batas karakter (MAX_MATERIAL_CHARS).
     Mengembalikan: (materi_aman, terpotong, panjang_asli, jumlah_sumber_aktif).
     """
     daftar_sumber = st.session_state.get("daftar_sumber", [])
@@ -917,48 +943,10 @@ def gabungkan_materi_aktif() -> tuple[str, bool, int, int]:
     if not sumber_aktif:
         return "", False, 0, 0
 
-    headers: list[str] = []
-    teks_norm: list[str] = []
-    for idx, s in enumerate(sumber_aktif, start=1):
-        headers.append(f"=== SUMBER {idx}: {s['judul']} ({s['tipe'].upper()}) ===\n")
-        teks_bersih, _, _ = potong_teks_aman(s["teks"].strip(), batas=max(MAX_MATERIAL_CHARS, len(s["teks"]) + 100))
-        teks_norm.append(teks_bersih)
-
-    gabungan_penuh = "\n\n".join(f"{h}{t}" for h, t in zip(headers, teks_norm)).strip()
-    panjang_asli = len(gabungan_penuh)
-
-    if panjang_asli <= MAX_MATERIAL_CHARS:
-        return gabungan_penuh, False, panjang_asli, len(sumber_aktif)
-
-    n = len(sumber_aktif)
-    overhead = sum(len(h) for h in headers) + 2 * max(0, n - 1)
-    sisa_budget = max(n * 200, MAX_MATERIAL_CHARS - overhead)
-
-    # Pembagian jatah adil (water-filling): sumber pendek tidak membuang kuota,
-    # sementara sumber panjang mendapat porsi rata yang seimbang.
-    jatah_akhir: dict[int, int] = {}
-    belum_selesai = list(range(n))
-    while belum_selesai:
-        jatah = max(1, sisa_budget // len(belum_selesai))
-        pendek = [i for i in belum_selesai if len(teks_norm[i]) <= jatah]
-        if not pendek:
-            for i in belum_selesai:
-                jatah_akhir[i] = jatah
-            break
-        for i in pendek:
-            jatah_akhir[i] = len(teks_norm[i])
-            sisa_budget -= len(teks_norm[i])
-        belum_selesai = [i for i in belum_selesai if i not in set(pendek)]
-
-    bagian_rapi: list[str] = []
-    for i in range(n):
-        potong_i, _, _ = potong_teks_aman(teks_norm[i], batas=jatah_akhir[i])
-        bagian_rapi.append(f"{headers[i]}{potong_i}")
-
-    materi_aman = "\n\n".join(bagian_rapi).strip()
-    if len(materi_aman) > MAX_MATERIAL_CHARS:
-        materi_aman = materi_aman[:MAX_MATERIAL_CHARS].rstrip()
-    return materi_aman, True, panjang_asli, n
+    sumber_tunggal = sumber_aktif[0]
+    teks_sumber = f"=== SUMBER: {sumber_tunggal['judul']} ({sumber_tunggal['tipe'].upper()}) ===\n{sumber_tunggal['teks'].strip()}"
+    materi_aman, terpotong, panjang_asli = potong_teks_aman(teks_sumber, MAX_MATERIAL_CHARS)
+    return materi_aman, terpotong, panjang_asli, 1
 
 
 def ekstrak_teks_pdf(uploaded_file) -> dict:
@@ -5113,23 +5101,76 @@ def tampilkan_dialog_pengaturan() -> None:
     )
 
     st.space("small")
+    secret_key = cfg["secret_key"]
     api_key_otomatis, sumber_key = ambil_api_key_otomatis(provider_pilihan)
-    input_kunci_lokal = st.session_state.get("api_keys_lokal", {}).get(cfg["secret_key"], "")
+    kunci_lokal_tersimpan = st.session_state.get("api_keys_lokal", {}).get(secret_key, "").strip()
+    bawaan_dilepas = bool(st.session_state.get("api_key_bawaan_dilepas", {}).get(secret_key, False))
+    versi_key = int(st.session_state.get("dialog_key_versi", 0))
 
-    if api_key_otomatis:
-        st.badge("API tersambung", icon=":material/check_circle:", color="green")
-        st.caption(f"Sumber aman: {sumber_key}")
-    else:
-        st.badge("Perlu API key lokal", icon=":material/vpn_key:", color="orange")
-        input_kunci_lokal = st.text_input(
-            cfg["label_kunci"],
-            value=input_kunci_lokal,
-            type="password",
-            placeholder=cfg["placeholder_kunci"],
-            help=cfg["info_kunci"],
-            key=f"dialog_key_{cfg['secret_key']}",
+    if kunci_lokal_tersimpan:
+        pratinjau = (
+            f"{kunci_lokal_tersimpan[:6]}…{kunci_lokal_tersimpan[-4:]}"
+            if len(kunci_lokal_tersimpan) > 10
+            else "••••••"
         )
-        st.caption(f"{cfg['info_kunci']} [Buat API key gratis di sini]({cfg['tautan_kunci']})")
+        st.badge("API kustom terpasang", icon=":material/check_circle:", color="green")
+        st.caption(
+            f"Memakai kunci kustom sesi ini (`{pratinjau}`). Tempel kunci baru di bawah untuk mengganti, "
+            "atau klik **Lepas API key** untuk mencopotnya."
+        )
+    elif api_key_otomatis and not bawaan_dilepas:
+        st.badge("API bawaan aktif", icon=":material/check_circle:", color="green")
+        st.caption(
+            f"Sumber aktif: {sumber_key}. Kamu tetap bisa menempel API key lain di bawah untuk mengganti, "
+            "atau klik **Lepas API key** untuk mencopot sementara."
+        )
+    else:
+        st.badge("API belum terpasang", icon=":material/vpn_key:", color="orange")
+        if api_key_otomatis and bawaan_dilepas:
+            st.caption(
+                "API key bawaan sedang dilepas untuk sesi ini. Tempel API key baru di bawah "
+                "atau klik **Pakai kunci bawaan** untuk memasang kembali."
+            )
+        else:
+            st.caption(f"{cfg['info_kunci']} [Buat API key gratis di sini]({cfg['tautan_kunci']})")
+
+    input_kunci_lokal = st.text_input(
+        f"{cfg['label_kunci']} (lepas-pasang)",
+        value=kunci_lokal_tersimpan,
+        type="password",
+        placeholder=cfg["placeholder_kunci"],
+        help="Tempel API key baru untuk mengganti kunci aktif, atau kosongkan dan klik Simpan untuk mencopot kunci kustom.",
+        key=f"dialog_key_{secret_key}_{versi_key}",
+    )
+
+    kunci_sedang_aktif = bool(kunci_lokal_tersimpan or (api_key_otomatis and not bawaan_dilepas))
+    bisa_kembali_bawaan = bool(api_key_otomatis and (kunci_lokal_tersimpan or bawaan_dilepas))
+    if kunci_sedang_aktif or bisa_kembali_bawaan:
+        with st.container(horizontal=True, gap="small"):
+            if kunci_sedang_aktif:
+                if st.button(
+                    "Lepas API key",
+                    icon=":material/link_off:",
+                    type="secondary",
+                    key=f"btn_lepas_key_{secret_key}",
+                ):
+                    st.session_state["api_keys_lokal"][secret_key] = ""
+                    st.session_state["api_key_bawaan_dilepas"][secret_key] = True
+                    st.session_state["dialog_key_versi"] = versi_key + 1
+                    st.toast("API key berhasil dilepas untuk sesi ini.", icon=":material/link_off:")
+                    st.rerun()
+            if bisa_kembali_bawaan:
+                if st.button(
+                    "Pakai kunci bawaan",
+                    icon=":material/restart_alt:",
+                    type="secondary",
+                    key=f"btn_pakai_bawaan_{secret_key}",
+                ):
+                    st.session_state["api_keys_lokal"][secret_key] = ""
+                    st.session_state["api_key_bawaan_dilepas"][secret_key] = False
+                    st.session_state["dialog_key_versi"] = versi_key + 1
+                    st.toast("Kembali memakai API key bawaan.", icon=":material/check_circle:")
+                    st.rerun()
 
     with st.expander("Ruang lingkup versi 1", icon=":material/info:"):
         st.markdown(
@@ -5188,8 +5229,13 @@ def tampilkan_dialog_pengaturan() -> None:
                 tema_berubah = mode_tema_baru != st.session_state.get("preferensi_tema_ui", "System")
                 st.session_state["provider_aktif"] = provider_pilihan
                 st.session_state["model_aktif"] = model_pilihan
-                if not api_key_otomatis:
-                    st.session_state["api_keys_lokal"][cfg["secret_key"]] = input_kunci_lokal.strip()
+                kunci_baru = (input_kunci_lokal or "").strip()
+                if kunci_baru:
+                    st.session_state["api_keys_lokal"][secret_key] = kunci_baru
+                    st.session_state["api_key_bawaan_dilepas"][secret_key] = False
+                elif kunci_lokal_tersimpan:
+                    # Jika pengguna mengosongkan kolom API kustom lalu klik Simpan, copot kunci kustom
+                    st.session_state["api_keys_lokal"][secret_key] = ""
                 if tema_berubah:
                     _minta_ganti_tema(mode_tema_baru)
                 else:
@@ -5612,12 +5658,13 @@ def render_hero_header(
 
 def render_panel_sumber_kanan() -> None:
     """
-    Merender panel kanan yang menampilkan daftar sumber aktif
-    beserta tombol Tambahkan sumber untuk membuka modal multi-sumber.
+    Merender panel kanan yang menampilkan daftar sumber beserta tombol Tambahkan sumber.
+    Maksimal 1 sumber dapat aktif dalam satu waktu agar pemakaian token dan fokus AI optimal.
     """
     daftar_sumber = st.session_state.get("daftar_sumber", [])
+    _pastikan_maksimal_satu_sumber_aktif(daftar_sumber)
     jumlah_total = len(daftar_sumber)
-    jumlah_aktif = sum(1 for s in daftar_sumber if s.get("aktif", True))
+    jumlah_aktif = 1 if any(s.get("aktif", False) for s in daftar_sumber) else 0
 
     ikon_tipe = {
         "pdf": ":material/picture_as_pdf:",
@@ -5636,11 +5683,11 @@ def render_panel_sumber_kanan() -> None:
         ):
             st.subheader("Sumber", icon=":material/library_books:")
             st.badge(
-                f"{jumlah_aktif}/{jumlah_total} aktif",
+                f"{jumlah_aktif}/1 aktif",
                 color="green" if jumlah_aktif > 0 else "gray",
             )
 
-        st.caption("Centang sumber yang ingin dijadikan rujukan AI.")
+        st.caption("Pilih 1 sumber aktif sebagai rujukan AI agar pemakaian token tetap hemat & utuh.")
 
         if not daftar_sumber:
             with st.container(border=True):
@@ -5649,21 +5696,27 @@ def render_panel_sumber_kanan() -> None:
                     "untuk mengunggah PDF, tautan web/YouTube, atau catatan teks."
                 )
         else:
+            chk_versi = int(st.session_state.get("chk_sumber_versi", 0))
             for sumber in daftar_sumber:
                 sid = sumber["id"]
                 ikon = ikon_tipe.get(sumber.get("tipe", "teks"), ":material/description:")
                 with st.container(border=True):
                     kolom_cek, kolom_del = st.columns([5.5, 1], vertical_alignment="center", gap="small")
                     with kolom_cek:
-                        aktif_lama = bool(sumber.get("aktif", True))
+                        aktif_lama = bool(sumber.get("aktif", False))
                         aktif_baru = st.checkbox(
                             sumber["judul"],
                             value=aktif_lama,
-                            key=f"chk_sumber_{sid}",
+                            key=f"chk_sumber_{sid}_{chk_versi}",
                         )
                         if aktif_baru != aktif_lama:
-                            sumber["aktif"] = aktif_baru
+                            if aktif_baru:
+                                _pastikan_maksimal_satu_sumber_aktif(daftar_sumber, prioritas_id=sid)
+                            else:
+                                sumber["aktif"] = False
+                            st.session_state["chk_sumber_versi"] = chk_versi + 1
                             simpan_sesi_aktif_ke_histori()
+                            st.rerun()
                     with kolom_del:
                         if st.button(
                             "",
@@ -6723,24 +6776,12 @@ def main() -> None:
                     ):
                         tampilkan_dialog_sumber()
         elif terpotong:
-            if jumlah_sumber_aktif > 1:
-                jatah_rata = MAX_MATERIAL_CHARS // jumlah_sumber_aktif
-                st.warning(
-                    f"Gabungan {jumlah_sumber_aktif} sumber aktif berjumlah {_format_angka_id(panjang_asli)} karakter "
-                    f"(melebihi batas {_format_angka_id(MAX_MATERIAL_CHARS)} karakter). "
-                    f"Agar semua sumber yang dicentang tetap terbaca oleh AI, jatah karakter dibagi merata "
-                    f"(~{_format_angka_id(jatah_rata)} karakter per sumber, total kini {_format_angka_id(len(materi_aktif))} karakter). "
-                    f"Matikan centang sumber lain jika ingin satu sumber dibaca lebih utuh.",
-                    title="Pembagian kuota adil per sumber aktif",
-                    icon=":material/content_cut:",
-                )
-            else:
-                st.warning(
-                    f"Sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
-                    f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
-                    title="Pemotongan teks aman aktif",
-                    icon=":material/content_cut:",
-                )
+            st.warning(
+                f"Sumber aktif cukup panjang ({_format_angka_id(panjang_asli)} karakter). "
+                f"Demi kestabilan batas token gratis, sistem memotong aman hingga {_format_angka_id(len(materi_aktif))} karakter.",
+                title="Pemotongan teks aman aktif",
+                icon=":material/content_cut:",
+            )
 
         tab1, tab2, tab3 = st.tabs(
             [
